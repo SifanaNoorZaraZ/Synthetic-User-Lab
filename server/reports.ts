@@ -1,0 +1,627 @@
+import PDFDocument from 'pdfkit';
+import {
+  EXPERIMENT_CONDITIONS,
+  HEURISTICS,
+  RESEARCH_PAPER_TITLE,
+  SEVERITY_LABELS,
+  type ExperimentRecord,
+  type ResearchReport,
+  type ResearchReportSection,
+} from '../shared/types.ts';
+import { deriveCanonicalExecutionMetadata } from '../shared/executionMetadata.ts';
+import { sanitizeCsvCell } from './security.ts';
+
+export const REPORT_SCHEMA_VERSION = 4;
+
+export function buildResearchReport(exp: ExperimentRecord): ResearchReport {
+  const cond = EXPERIMENT_CONDITIONS[exp.condition];
+  const durationSec = (exp.metrics.executionTimeMs / 1000).toFixed(1);
+  const meta = deriveCanonicalExecutionMetadata(exp);
+  const modeLabel = meta.executionModeLabel;
+
+  const mismatch = exp.taskMismatch?.detected ? exp.taskMismatch : null;
+  const restriction = exp.accessRestriction || null;
+  const genuineIssues = exp.issues.filter((i) => i.classification !== 'task_website_mismatch');
+  const excludedCount = exp.metrics.excludedMismatchCount ?? (mismatch ? 1 : 0);
+  const isUnscoredBlocked = Boolean(restriction) && genuineIssues.length === 0;
+  const hasAllUnscoredNotes =
+    exp.heuristicScores.length > 0 &&
+    exp.heuristicScores.every((s) => s.score === 0 && /not scored|insufficient/i.test(s.notes));
+  const isUnscoredEval = isUnscoredBlocked || meta.evaluationSource === 'not_scored' || hasAllUnscoredNotes;
+
+  const timelineText = exp.actions.length
+    ? exp.actions
+        .map(
+          (a) =>
+            `Step ${a.actionNumber} [${a.actionType.toUpperCase()}]${a.decisionSource ? ` [${a.decisionSource === 'gemini' ? 'Gemini AI' : a.decisionSource === 'fallback' ? 'Fallback' : 'Browser Layer'}]` : ''} on "${a.targetElement}" — Status: ${a.status} (${a.durationMs || 0}ms)${a.screenshotRef ? ' [screenshot captured]' : ''}\n` +
+            (a.model || a.apiStatus || a.apiLatencyMs != null || (a.retryCount ?? 0) > 0
+              ? `  API Telemetry: model=${a.model || 'n/a'}, status=${a.apiStatus || 'n/a'}, latency=${a.apiLatencyMs != null ? `${a.apiLatencyMs}ms` : 'n/a'}, retries=${a.retryCount ?? 0}, personaSent=${a.personaInstructionsSent == null ? 'n/a' : a.personaInstructionsSent ? 'yes' : 'no'}\n`
+              : '') +
+            `  Reasoning: ${a.reasoningSummary}\n` +
+            (a.personaBehaviorNote ? `  Persona Evidence: ${a.personaBehaviorNote}\n` : '') +
+            (a.e3ConstraintNote ? `  E3 Evidence: ${a.e3ConstraintNote}\n` : '') +
+            (a.observation ? `  Observation: ${a.observation}\n` : '') +
+            (a.errorDetails ? `  Error: ${a.errorDetails}\n` : ''),
+        )
+        .join('\n')
+    : 'No browser actions were recorded for this experiment.';
+
+  const restrictionBlock = restriction
+    ? `Experiment Observation — ${restriction.label}\n` +
+      `  Classification: Access Restriction (${restriction.kind}) — NOT a Nielsen heuristic violation\n` +
+      `  HTTP Status: ${restriction.httpStatus ?? 'Unavailable'}\n` +
+      `  Reason: ${restriction.reason}\n` +
+      `  Evidence: ${restriction.evidence}\n` +
+      `  Scoring Impact: Excluded from website usability defect counts and usability score averages.\n\n`
+    : '';
+
+  const mismatchBlock = mismatch
+    ? `Experiment Observation — ${mismatch.classification}\n` +
+      `  Classification: ${mismatch.classification} (NOT a Nielsen heuristic violation)\n` +
+      (mismatch.websiteDomainType ? `  Target Website Domain: ${mismatch.websiteDomainType}\n` : '') +
+      (mismatch.requestedTaskDomain ? `  Requested Task Domain: ${mismatch.requestedTaskDomain}\n` : '') +
+      `  Why Task Could Not Be Completed: ${mismatch.reason}\n` +
+      `  Evidence: ${mismatch.evidence}\n` +
+      `  Scoring Impact: Excluded from website usability defect counts, average severity calculations, and heuristic penalties.\n\n`
+    : '';
+
+  const defectsText = genuineIssues.length
+    ? genuineIssues
+        .map(
+          (i) =>
+            `${i.issueCode} · ${i.heuristicCategory} · Severity ${i.severity} (${SEVERITY_LABELS[i.severity]})\n` +
+            `  Classification: Website Usability Defect\n` +
+            `  Description: ${i.description}\n` +
+            `  Evidence: ${i.evidence}\n` +
+            `  Screenshot Evidence: ${i.screenshotRef ? 'Attached in session action record' : 'Not captured'}\n` +
+            `  Affected Element: ${i.affectedElement}\n` +
+            `  User Impact: ${i.userImpact}\n` +
+            `  Recommendation: ${i.suggestedImprovement}`,
+        )
+        .join('\n\n')
+    : 'No genuine website usability defects with supporting browser evidence were recorded during this session.';
+
+  const issuesText =
+    mismatch || restriction
+      ? `${restrictionBlock}${mismatchBlock}Genuine Website Usability Defects (${genuineIssues.length}):\n${defectsText}`
+      : defectsText;
+
+  const heuristicNotePrefix =
+    `Evaluation Source: ${meta.evaluationSourceLabel}\n` +
+    (meta.evaluationSource === 'fallback'
+      ? 'Provenance Note: Heuristic conclusions below were generated by rule-based fallback logic (NOT a verified Gemini AI evaluation). Browser action logs remain factual Chromium observations.\n\n'
+      : meta.evaluationSource === 'unknown'
+        ? 'Provenance Note: Historical record lacks evaluation source metadata.\n\n'
+        : '\n') +
+    (restriction
+      ? `Note: ${restriction.label} prevented observing the live target workflow. Heuristics are marked Not scored rather than penalized or inflated.\n\n`
+      : mismatch
+        ? 'Note: A Task-Website Mismatch was detected for this run. Target website heuristics are not penalized for unrelated task requirements; only genuine observed usability defects affect scores.\n\n'
+        : '');
+
+  const heuristicTableText =
+    heuristicNotePrefix +
+    (exp.heuristicScores.length
+      ? exp.heuristicScores
+          .map(
+            (s) =>
+              `${s.heuristicId}. ${s.name}: ${isUnscoredEval ? 'Not scored' : s.score === 0 && /not scored|insufficient/i.test(s.notes) ? 'Not scored' : `${s.score}/100`} (${s.issueCount} defect(s), max severity ${s.maxSeverity}) — ${s.notes}`,
+          )
+          .join('\n')
+      : HEURISTICS.map((h) => `${h.id}. ${h.name}: Not scored`).join('\n'));
+
+  const personaInjectedShort =
+    meta.personaInstructionsSent === 'yes'
+      ? meta.executionMode === 'hybrid'
+        ? 'Partial (Gemini actions only)'
+        : 'Yes'
+      : meta.personaInstructionsSent === 'no'
+        ? 'No'
+        : meta.personaInstructionsSent === 'not_applicable'
+          ? 'N/A (E1)'
+          : 'Unverified';
+
+  const sections: ResearchReportSection[] = [
+    {
+      number: 1,
+      title: 'Experiment Overview',
+      content:
+        `Experiment ID: ${exp.id}\n` +
+        `Executed: ${new Date(exp.startedAt).toUTCString()}\n` +
+        `Execution Mode: ${modeLabel}\n` +
+        `Task Status: ${exp.status.toUpperCase()} (Task Completed: ${meta.taskCompleted ? 'Yes' : 'No'})\n` +
+        `Evaluation Source: ${meta.evaluationSourceLabel}\n` +
+        `Research Eligibility: ${meta.researchEligibilityLabel} — ${meta.researchEligibilityReason}\n` +
+        (restriction
+          ? `Access Restriction: ${restriction.label} (HTTP ${restriction.httpStatus ?? 'unknown'}; excluded from usability scoring)\n`
+          : '') +
+        (mismatch
+          ? `Outcome Classification: Task-Website Mismatch (excluded from website usability defect scoring)\n`
+          : '') +
+        `Action Breakdown: ${meta.geminiActions} Gemini action(s), ${meta.fallbackActions} fallback action(s), ${meta.browserLayerActions} browser-layer action(s)\n` +
+        `Gemini API Calls: ${meta.apiCallsSucceeded}/${meta.apiCallsAttempted} succeeded (${meta.apiCallsFailed} failed; last status: ${meta.lastApiStatus}${meta.retryWindow ? `, retryWindow=${meta.retryWindow}` : ''})\n` +
+        (meta.fallbackCategory !== 'none' || meta.fallbackReason
+          ? `Fallback Category: ${meta.fallbackCategoryLabel}${meta.fallbackReason ? ` — ${meta.fallbackReason}` : ''}\n`
+          : '') +
+        `Persona Instructions Sent: ${meta.personaInstructionsSentLabel}\n` +
+        `Persona Behavior Verified: ${meta.personaBehaviorVerifiedLabel}\n` +
+        (exp.condition !== 'E1'
+          ? `Persona Verification Breakdown: instructionsIncluded=${meta.personaInstructionsIncludedCount}, reasoningObserved=${meta.personaReasoningObserved ? 'Yes' : 'No'}, actionsObserved=${meta.personaActionsObserved ? `Yes (${meta.personaActionsObservedCount})` : 'No'}\n`
+          : '') +
+        `Information Extraction Status: ${meta.informationExtractionStatusLabel}\n` +
+        `Evidence Verification: ${meta.evidenceVerificationStatusLabel}\n` +
+        `E3 Human Constraints: ${meta.e3ConstraintsLabel}\n` +
+        `Canonical Trace: personaInjected=${personaInjectedShort}, personaComparison=${meta.personaComparisonIncluded ? 'Included' : 'Excluded from persona-comparison research'}, taskIntent=${meta.taskIntent || 'unspecified'}, detailPagesInspected=${meta.detailPagesInspectedCount}, listingLevelCards=${meta.listingLevelProductsCount}${meta.productDetailRateLimited ? ', productDetailRateLimited=yes' : ''}${meta.rateLimitRetryCount > 0 ? `, rateLimitRetries=${meta.rateLimitRetryCount}` : ''}, captchaDetectedBy=${meta.captchaDetectedBy || 'none'}, validationRejections=${meta.validationRejections}\n` +
+        `Configured Model: ${meta.configuredModel}\n` +
+        `Target Website: ${exp.websiteUrl}\n` +
+        `Summary: ${exp.summary || 'Autonomous usability session recorded in Synthetic User Lab.'}`,
+    },
+    {
+      number: 2,
+      title: 'Research Objective',
+      content:
+        `This study evaluates whether an autonomous LLM-driven browser agent operating under "${cond.title}" ` +
+        `can execute the specified end-user task on ${exp.websiteUrl}, reveal evidence-backed usability friction, ` +
+        `and quantify interface quality across Nielsen's ten usability heuristics.`,
+    },
+    {
+      number: 3,
+      title: 'Methodology',
+      content:
+        `Each session launches an isolated headless Chromium browser context via Playwright with SSRF protection, ` +
+        `strict execution timeouts, loop detection, and real DOM element extraction. At every step, visible text, ` +
+        `headings, interactive controls, and error banners are inspected to choose a validated browser action. ` +
+        `All reported metrics derive strictly from executed actions and observed page evidence.`,
+    },
+    {
+      number: 4,
+      title: 'Website and Task Details',
+      content:
+        `Target URL: ${exp.websiteUrl}${
+          exp.isDemoTarget
+            ? exp.websiteUrl.toLowerCase().includes('shopsmart')
+              ? ' (Built-in ShopSmart synthetic e-commerce sandbox)'
+              : ' (Built-in CampusConnect demonstration sandbox)'
+            : ''
+        }\n` +
+        `Assigned Task: ${exp.taskDescription}\n` +
+        `Maximum Allowed Steps: ${exp.maxSteps}\n` +
+        `Researcher Notes: ${exp.notes || 'None provided.'}`,
+    },
+    {
+      number: 5,
+      title: 'Persona Profile',
+      content:
+        `${exp.personaSnapshot.code} — ${exp.personaSnapshot.name} (Age ${exp.personaSnapshot.age}, Experience: ${exp.personaSnapshot.experience}, Language: ${exp.personaSnapshot.languageFluency})\n` +
+        `Trait Ratings (1–10): Patience ${exp.personaSnapshot.patience}, Working Memory ${exp.personaSnapshot.memory}, Visual Ability ${exp.personaSnapshot.visualAbility}\n` +
+        `Behaviour Summary: ${exp.personaSnapshot.behaviour}\n` +
+        `Decision Strategy: ${exp.personaSnapshot.decisionStrategy}\n` +
+        `Task Execution Strategy: ${exp.personaSnapshot.taskExecutionStrategy}`,
+    },
+    {
+      number: 6,
+      title: 'Experimental Condition',
+      content: `${cond.title}: ${cond.summary}\n${cond.details.map((d) => `- ${d}`).join('\n')}`,
+    },
+    {
+      number: 7,
+      title: 'Browser Interaction Timeline',
+      content: timelineText,
+    },
+    {
+      number: 8,
+      title: 'Observed Usability Problems',
+      content: issuesText,
+    },
+    {
+      number: 9,
+      title: 'Heuristic Evaluation',
+      content: heuristicTableText,
+    },
+    {
+      number: 10,
+      title: 'Quantitative Metrics',
+      content:
+        `Task Completed: ${meta.taskCompleted ? 'Yes (verified by DOM evidence)' : 'No'}\n` +
+        `Research Eligibility: ${meta.researchEligibilityLabel} (${meta.researchEligibilityReason})\n` +
+        `Execution Mode: ${meta.executionModeLabel} (${meta.geminiActions} Gemini / ${meta.fallbackActions} fallback action(s))\n` +
+        `Gemini API Calls: ${meta.apiCallsSucceeded}/${meta.apiCallsAttempted} succeeded (${meta.apiCallsFailed} failed)\n` +
+        (meta.fallbackCategory !== 'none' || meta.fallbackReason
+          ? `Fallback Category: ${meta.fallbackCategoryLabel}${meta.fallbackReason ? ` — ${meta.fallbackReason}` : ''}\n`
+          : '') +
+        `Persona Instructions Sent: ${meta.personaInstructionsSentLabel}\n` +
+        `Persona Behavior Verified: ${meta.personaBehaviorVerifiedLabel}\n` +
+        `Information Extraction Status: ${meta.informationExtractionStatusLabel}\n` +
+        `Evidence Verification: ${meta.evidenceVerificationStatusLabel}\n` +
+        `E3 Human Constraints: ${meta.e3ConstraintsLabel}\n` +
+        `Evaluation Source: ${meta.evaluationSourceLabel}\n` +
+        `Task-Website Mismatch Detected: ${mismatch ? 'Yes (excluded from defect counts & average severity)' : 'No'}\n` +
+        `Access Restriction Encountered: ${restriction ? `Yes — ${restriction.label}` : 'No'}\n` +
+        `Action Success Rate: ${exp.metrics.actionSuccessRate}%\n` +
+        `Total Actions: ${exp.metrics.totalActions} (${exp.metrics.successfulActions} succeeded, ${exp.metrics.failedActions} failed)\n` +
+        `Retries Recorded: ${exp.metrics.retries}\n` +
+        `Execution Time: ${durationSec} seconds\n` +
+        `Genuine Website Usability Defects: ${exp.metrics.usabilityIssueCount}\n` +
+        `Average Severity (Genuine Defects Only): ${exp.metrics.averageSeverity} / 4\n` +
+        `Excluded Mismatch Observations: ${excludedCount}\n` +
+        `Composite Usability Score: ${
+          isUnscoredBlocked
+            ? 'Not scored (access restricted)'
+            : isUnscoredEval
+              ? 'Not scored (insufficient evidence)'
+              : exp.metrics.usabilityScore > 0
+                ? `${exp.metrics.usabilityScore} / 100`
+                : 'Not scored (insufficient evidence)'
+        }`,
+    },
+    {
+      number: 11,
+      title: 'Task Completion Evidence',
+      content: (() => {
+        const info = meta.infoExtraction;
+        const infoBlock = info
+          ? `Information Extraction Status: ${meta.informationExtractionStatusLabel}\n` +
+            `Evidence Verification: ${meta.evidenceVerificationStatusLabel}\n` +
+            `Requested Information: ${info.requestedInformation}\n` +
+            `Extracted Definition: ${info.extractedDefinition || 'Not verified'}\n` +
+            `Identified Key Components: ${info.identifiedKeyComponents.length ? info.identifiedKeyComponents.join(', ') : 'Not verified'}\n` +
+            `Summary: ${info.summary || 'Not verified'}\n` +
+            `Source URL: ${info.sourceUrl || exp.websiteUrl}\n` +
+            `Supporting Text: ${info.supportingText || 'Not verified'}\n` +
+            `Missing Requirements: ${info.missingRequirements.length ? info.missingRequirements.join('; ') : 'None'}\n` +
+            `Verification Note: ${info.verificationNote}\n\n`
+          : '';
+        if (exp.completionEvidence) {
+          return `${infoBlock}Confirmed Evidence: "${exp.completionEvidence}"`;
+        }
+        if (restriction) {
+          return (
+            `${infoBlock}Task could not be completed due to an external access restriction (${restriction.label}). No protections or rate limits were bypassed and no product-detail inspection was fabricated. Verified detail pages inspected: ${meta.detailPagesInspectedCount}.` +
+            (exp.executionTrace?.listingLevelEvidence
+              ? `\nPreserved Listing-Level Evidence (${meta.listingLevelProductsCount} search-result card(s) — NOT verified product-detail inspection): ${exp.executionTrace.listingLevelEvidence}`
+              : '') +
+            `\nEvidence: ${restriction.evidence}`
+          );
+        }
+        if (mismatch) {
+          return `${infoBlock}Task could not be completed due to a Task-Website Mismatch (not a website usability defect). Reason: ${mismatch.reason}`;
+        }
+        return `${infoBlock}No completion confirmation was verified (status: ${exp.status}). Stop reason: ${info?.verificationNote || exp.stopReason || 'Task ended before reaching confirmation state.'}`;
+      })(),
+    },
+    {
+      number: 12,
+      title: 'Discussion',
+      content:
+        `Under ${cond.title} with persona ${exp.personaSnapshot.code} (${exp.personaSnapshot.name}), the agent ` +
+        `achieved a ${exp.metrics.actionSuccessRate}% action success rate over ${exp.metrics.totalActions} action(s) ` +
+        `in ${durationSec}s. ` +
+        (restriction
+          ? `The target website served an external access restriction (${restriction.label}) rather than the live workflow. Access restrictions are recorded as observations and excluded from usability defect scoring. `
+          : mismatch
+            ? `The session identified a Task-Website Mismatch (${mismatch.reason}). This task failure is preserved as an experiment observation and excluded from website usability defect metrics. ${genuineIssues.length} genuine website usability defect(s) were recorded separately. `
+            : `The session surfaced ${exp.metrics.usabilityIssueCount} evidence-grounded website usability defect(s). `) +
+        (meta.executionMode === 'fallback'
+          ? 'Because this run executed in Deterministic Fallback mode (0 Gemini agent actions), findings reflect rule-based interaction heuristics rather than Gemini persona reasoning. Evaluation Source: ' + meta.evaluationSourceLabel + '. Research Eligibility: ' + meta.researchEligibilityLabel + '.'
+          : meta.executionMode === 'hybrid'
+            ? `Because this run executed in Hybrid Gemini + Fallback mode (${meta.geminiActions} Gemini action(s), ${meta.fallbackActions} fallback action(s)), Gemini did not drive the entire session and fallback actions cannot verify persona simulation. Therefore this run is excluded from primary pure-Gemini research comparisons. Evaluation Source: ${meta.evaluationSourceLabel}. Research Eligibility: ${meta.researchEligibilityLabel}.`
+            : meta.evaluationSource !== 'gemini'
+              ? `Browser execution used Gemini AI (${meta.geminiActions} Gemini action(s), ${meta.fallbackActions} fallback action(s)), while usability scoring used ${meta.evaluationSourceLabel}. ${meta.researchEligibilityReason} Research Eligibility: ${meta.researchEligibilityLabel}.`
+              : `Findings reflect live Gemini reasoning coupled with observed Playwright browser execution and ${meta.evaluationSourceLabel}. Research Eligibility: ${meta.researchEligibilityLabel}.`) +
+        (meta.informationExtractionStatus === 'incomplete'
+          ? ` ${meta.infoExtraction?.verificationNote || 'The browser located the relevant section, but the complete requested definition and key components were not verified. The task is therefore marked Incomplete.'}`
+          : ''),
+    },
+    {
+      number: 13,
+      title: 'Limitations',
+      content:
+        `- Synthetic user agents approximate but cannot replace empirical sessions with diverse human participants.\n` +
+        `- Dynamic client-side widgets, third-party authentication, CAPTCHAs, and payment gates intentionally halt automated execution.\n` +
+        `- Browser-local anonymous identity stores history per browser profile and does not persist across cleared cookies or devices.\n` +
+        `- Single-run observations should be paired with multi-condition comparisons (E1 vs E2 vs E3) before generalizing usability claims.`,
+    },
+    {
+      number: 14,
+      title: 'Recommendations',
+      content: genuineIssues.length
+        ? genuineIssues
+            .map((i, idx) => `${idx + 1}. [${i.heuristicCategory}] ${i.suggestedImprovement}`)
+            .join('\n') +
+          (mismatch
+            ? `\n\nStudy Design Note: Re-run the assigned task on a domain-matched target website, or assign a task supported by ${exp.websiteUrl}.`
+            : '')
+        : mismatch
+          ? `No genuine website usability defect recommendations apply to ${exp.websiteUrl} for this mismatched task. Assign a task that matches the target website domain before drawing usability conclusions.`
+          : 'Continue testing across E2 and E3 personas (especially Elderly User P2 and Non-Native English Speaker P4) to evaluate readability and cognitive friction.',
+    },
+    {
+      number: 15,
+      title: 'Conclusion',
+      content:
+        `Experiment ${exp.id} concluded with status "${exp.status}" on ${exp.websiteUrl}` +
+        (mismatch ? ' and was classified as a Task-Website Mismatch (excluded from website usability defect counts).' : '.') +
+        ` Recorded browser logs, observations, heuristic evaluations, and quantitative metrics are preserved in the session database ` +
+        `for longitudinal comparison and reproducible academic reporting.`,
+    },
+  ];
+
+  return {
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    experimentId: exp.id,
+    generatedAt: new Date().toISOString(),
+    executionMode: meta.executionMode,
+    canonicalMetadata: meta,
+    title: `Usability Research Report — ${exp.id}`,
+    paperTitle: RESEARCH_PAPER_TITLE,
+    sections,
+  };
+}
+
+export function generateReportPdfBuffer(report: ResearchReport, exp: ExperimentRecord): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const doc = new PDFDocument({ margin: 54, size: 'A4' });
+    const chunks: Buffer[] = [];
+    doc.on('data', (chunk: Buffer) => chunks.push(chunk));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+
+    // Header
+    doc.fillColor('#2B1E16').fontSize(9).text('SYNTHETIC USER LAB · RESEARCH REPORT', { align: 'left' });
+    doc.moveDown(0.3);
+    doc.fillColor('#1E140E').fontSize(19).text(report.paperTitle, { align: 'left' });
+    doc.moveDown(0.4);
+    const meta = report.canonicalMetadata || deriveCanonicalExecutionMetadata(exp);
+    doc
+      .fillColor('#6E5A4D')
+      .fontSize(9.5)
+      .text(
+        `Experiment: ${exp.id}  |  Condition: ${exp.condition}  |  Persona: ${exp.personaSnapshot.code} (${exp.personaSnapshot.name})`,
+      );
+    doc.text(
+      `Execution Mode: ${meta.executionModeLabel}  |  Task Status: ${exp.status.toUpperCase()}  |  Evaluation Source: ${meta.evaluationSourceLabel}  |  Research Eligibility: ${meta.researchEligibilityLabel}`,
+    );
+    doc.text(
+      `Persona Instructions: ${meta.personaInstructionsSentLabel}  |  Persona Behavior Verification: ${meta.personaBehaviorVerifiedLabel}`,
+    );
+    doc.text(
+      `Information Extraction Status: ${meta.informationExtractionStatusLabel}  |  Evidence Verification: ${meta.evidenceVerificationStatusLabel}`,
+    );
+    if (meta.executionMode !== 'gemini' || meta.evaluationSource !== 'gemini' || meta.informationExtractionStatus === 'incomplete') {
+      doc.moveDown(0.2);
+      doc.fillColor('#6E3029').fontSize(8.8).text(meta.researchEligibilityReason, { lineGap: 2 });
+    }
+    doc.moveDown(0.5);
+    doc.strokeColor('#D4C4B2').lineWidth(0.75).moveTo(54, doc.y).lineTo(541, doc.y).stroke();
+    doc.moveDown(0.8);
+
+    for (const sec of report.sections) {
+      if (doc.y > 700) doc.addPage();
+      doc.fillColor('#3B281E').fontSize(12).text(`${sec.number}. ${sec.title}`);
+      doc.moveDown(0.25);
+      doc.fillColor('#33251D').fontSize(9.5).text(sec.content, { lineGap: 2.5 });
+      doc.moveDown(0.75);
+    }
+
+    doc.end();
+  });
+}
+
+export function generateExperimentCsv(exp: ExperimentRecord): string {
+  const meta = deriveCanonicalExecutionMetadata(exp);
+  const rows: string[] = [];
+  rows.push(
+    [
+      'record_type',
+      'experiment_id',
+      'website_url',
+      'condition',
+      'persona_code',
+      'persona_name',
+      'execution_mode',
+      'execution_mode_label',
+      'research_eligibility',
+      'task_completed',
+      'experiment_status',
+      'gemini_actions',
+      'fallback_actions',
+      'api_calls_succeeded',
+      'api_calls_failed',
+      'api_calls_attempted',
+      'last_api_status',
+      'persona_instructions_sent',
+      'persona_behavior_verified',
+      'e3_constraints_status',
+      'evaluation_source',
+      'information_extraction_status',
+      'evidence_verification_status',
+      'research_eligibility_reason',
+      'persona_comparison_included',
+      'fallback_category',
+      'action_number',
+      'action_type',
+      'decision_source',
+      'target_element',
+      'action_status',
+      'duration_ms',
+      'issue_classification',
+      'heuristic_category',
+      'severity',
+      'description',
+      'evidence',
+      'timestamp',
+    ]
+      .map(sanitizeCsvCell)
+      .join(','),
+  );
+
+  const canonicalCols = [
+    meta.executionMode,
+    meta.executionModeLabel,
+    meta.researchEligibilityLabel,
+    meta.taskCompleted ? 'yes' : 'no',
+    exp.status,
+    meta.geminiActions,
+    meta.fallbackActions,
+    meta.apiCallsSucceeded,
+    meta.apiCallsFailed,
+    meta.apiCallsAttempted,
+    meta.lastApiStatus,
+    meta.personaInstructionsSentLabel,
+    meta.personaBehaviorVerifiedLabel,
+    meta.e3ConstraintsLabel,
+    meta.evaluationSourceLabel,
+    meta.informationExtractionStatusLabel,
+    meta.evidenceVerificationStatusLabel,
+    meta.researchEligibilityReason,
+    meta.personaComparisonIncluded ? 'yes' : 'no',
+    meta.fallbackCategoryLabel,
+  ];
+
+  for (const a of exp.actions) {
+    rows.push(
+      [
+        'action',
+        exp.id,
+        exp.websiteUrl,
+        exp.condition,
+        exp.personaSnapshot.code,
+        exp.personaSnapshot.name,
+        ...canonicalCols,
+        a.actionNumber,
+        a.actionType,
+        a.decisionSource ?? '',
+        a.targetElement,
+        a.status,
+        a.durationMs ?? 0,
+        '',
+        '',
+        '',
+        a.reasoningSummary,
+        a.observation ?? a.errorDetails ?? '',
+        a.timestamp,
+      ]
+        .map(sanitizeCsvCell)
+        .join(','),
+    );
+  }
+
+  if (exp.taskMismatch?.detected) {
+    rows.push(
+      [
+        'task_mismatch_observation',
+        exp.id,
+        exp.websiteUrl,
+        exp.condition,
+        exp.personaSnapshot.code,
+        exp.personaSnapshot.name,
+        ...canonicalCols,
+        '',
+        '',
+        '',
+        exp.taskMismatch.websiteDomainType ?? exp.websiteUrl,
+        '',
+        '',
+        'task_website_mismatch',
+        exp.taskMismatch.classification,
+        '',
+        exp.taskMismatch.reason,
+        exp.taskMismatch.evidence,
+        exp.completedAt ?? exp.startedAt,
+      ]
+        .map(sanitizeCsvCell)
+        .join(','),
+    );
+  }
+
+  if (exp.accessRestriction) {
+    rows.push(
+      [
+        'access_restriction_observation',
+        exp.id,
+        exp.websiteUrl,
+        exp.condition,
+        exp.personaSnapshot.code,
+        exp.personaSnapshot.name,
+        ...canonicalCols,
+        '',
+        '',
+        'browser_layer',
+        exp.accessRestriction.label,
+        'blocked',
+        '',
+        exp.accessRestriction.kind,
+        exp.accessRestriction.label,
+        '',
+        exp.accessRestriction.reason,
+        exp.accessRestriction.evidence,
+        exp.completedAt ?? exp.startedAt,
+      ]
+        .map(sanitizeCsvCell)
+        .join(','),
+    );
+  }
+
+  for (const i of exp.issues) {
+    rows.push(
+      [
+        'issue',
+        exp.id,
+        exp.websiteUrl,
+        exp.condition,
+        exp.personaSnapshot.code,
+        exp.personaSnapshot.name,
+        ...canonicalCols,
+        '',
+        '',
+        meta.evaluationSource,
+        i.affectedElement,
+        '',
+        '',
+        i.classification ?? 'usability_defect',
+        i.heuristicCategory,
+        i.severity,
+        i.description,
+        i.evidence,
+        exp.completedAt ?? exp.startedAt,
+      ]
+        .map(sanitizeCsvCell)
+        .join(','),
+    );
+  }
+
+  if (
+    exp.actions.length === 0 &&
+    exp.issues.length === 0 &&
+    !exp.taskMismatch?.detected &&
+    !exp.accessRestriction
+  ) {
+    rows.push(
+      [
+        'summary',
+        exp.id,
+        exp.websiteUrl,
+        exp.condition,
+        exp.personaSnapshot.code,
+        exp.personaSnapshot.name,
+        ...canonicalCols,
+        '',
+        '',
+        meta.evaluationSource,
+        exp.websiteUrl,
+        exp.status,
+        exp.metrics.executionTimeMs,
+        '',
+        '',
+        '',
+        exp.summary ?? '',
+        exp.completionEvidence ?? exp.stopReason ?? '',
+        exp.completedAt ?? exp.startedAt,
+      ]
+        .map(sanitizeCsvCell)
+        .join(','),
+    );
+  }
+
+  return rows.join('\n');
+}

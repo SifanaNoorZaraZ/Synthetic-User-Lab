@@ -1,0 +1,6 @@
+{
+  "name": "Synthetic User Lab",
+  "description": "An AI-powered usability testing research platform using LLM agents, autonomous persona simulation, Playwright browser automation, and heuristic evaluation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

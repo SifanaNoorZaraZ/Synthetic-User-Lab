@@ -1,0 +1,2483 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import {
+  type AccessRestrictionInfo,
+  type ActionType,
+  type ExecutionMode,
+  type ExecutionTrace,
+  type ExperimentAction,
+  type ExperimentCondition,
+  type ExperimentStatus,
+  type GeminiApiStatus,
+  type Persona,
+} from '../shared/types.ts';
+import {
+  classifyFallbackCategory,
+  deriveCanonicalExecutionMetadata,
+} from '../shared/executionMetadata.ts';
+import {
+  appendExperimentAction,
+  finalizeExperiment,
+  insertExperimentSkeleton,
+  updateExperimentProgress,
+} from './db.ts';
+import { renderCampusConnectPage } from './demoCampusConnect.ts';
+import { renderShopSmartPage } from './demoShopSmart.ts';
+import {
+  computeStateFingerprint,
+  decideNextAgentAction,
+  detectTaskIntent,
+  evaluateExperimentHeuristics,
+  getActiveGeminiCooldown,
+  getConfiguredModel,
+  isBackwardOrExitControl,
+  isFastGeminiModel,
+  isGeminiKeyConfigured,
+  isGroundedE3Note,
+  isGroundedPersonaNote,
+  isRegistrationTaskDescription,
+  verifyInfoRetrievalEvidence,
+  verifyRegistrationMilestones,
+  type InteractiveElementInfo,
+  type ObservedProductRecord,
+  type PageSnapshot,
+  type ProductDetailInfo,
+  type ProductListingInfo,
+} from './gemini.ts';
+import { isDemoCampusConnectUrl, isDemoShopSmartUrl, validatePublicUrl } from './security.ts';
+
+/**
+ * Identifies external HTTP 429 rate limiting or minimal "Retry in Xs" / "Too Many Requests" throttle screens.
+ */
+export function isRateLimitResponse(params: {
+  httpStatus?: number | null;
+  bodyExcerpt?: string | null;
+  interactiveElementCount?: number;
+  accessRestriction?: AccessRestrictionInfo | null;
+}): boolean {
+  if (params.httpStatus === 429) return true;
+  if (params.accessRestriction?.kind === 'external_rate_limit') return true;
+  const count = params.interactiveElementCount ?? 0;
+  const text = params.bodyExcerpt || '';
+  if (count <= 2 && /\b(retry\s+in\s+\d{1,2}\s*s|too many requests|rate limit(?:ed)?)\b/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Normalizes a URL to its origin host key so HTTP 429 cooldown retries are capped per host
+ * instead of retrying every distinct product detail URL on the same rate-limited domain.
+ */
+export function extractRateLimitOriginKey(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin.toLowerCase();
+  } catch {
+    return rawUrl.trim().toLowerCase().slice(0, 120);
+  }
+}
+
+/**
+ * Formats visible search/category cards strictly as listing-level evidence (never detail-page inspections).
+ */
+export function formatListingLevelEvidence(
+  listings: ProductListingInfo[],
+  maxItems = 5,
+): { count: number; summary: string } {
+  const clean = listings.filter((p) => Boolean(p.title && p.title.trim().length > 0));
+  if (clean.length === 0) return { count: 0, summary: '' };
+  const summary = clean
+    .slice(0, maxItems)
+    .map((p, idx) => {
+      const parts = [p.title.trim().slice(0, 80)];
+      if (p.price) parts.push(p.price.trim());
+      if (p.rating) parts.push(p.rating.trim());
+      if (p.reviews) parts.push(p.reviews.trim());
+      return `(${idx + 1}) ${parts.join(' | ')}`;
+    })
+    .join('; ');
+  return { count: clean.length, summary };
+}
+
+const MAX_CONCURRENT_SESSIONS = Math.max(1, Number(process.env.MAX_CONCURRENT_SESSIONS || 2));
+const DEFAULT_SESSION_TIMEOUT_MS = isFastGeminiModel() ? 240_000 : 480_000;
+const SESSION_TIMEOUT_MS = Math.min(
+  900_000,
+  Math.max(60_000, Number(process.env.EXPERIMENT_SESSION_TIMEOUT_MS || DEFAULT_SESSION_TIMEOUT_MS)),
+); // 4 min default for fast flash-lite runs; 8 min for heavier models
+const MAX_CONSECUTIVE_GEMINI_FAILURES = 2;
+
+export interface LiveStreamEvent {
+  type: 'status' | 'action' | 'issue' | 'complete' | 'error';
+  experimentId: string;
+  payload: Record<string, unknown>;
+  timestamp: string;
+}
+
+type StreamListener = (event: LiveStreamEvent) => void;
+
+const activeRuns = new Map<
+  string,
+  { abort: AbortController; listeners: Set<StreamListener>; signature: string }
+>();
+
+export function getActiveRunCount(): number {
+  return activeRuns.size;
+}
+
+export function hasActiveDuplicateRun(params: {
+  browserId: string;
+  websiteUrl: string;
+  taskDescription: string;
+  condition: ExperimentCondition;
+  personaId: string;
+}): boolean {
+  const sig = `${params.browserId}|${params.websiteUrl.trim().toLowerCase()}|${params.taskDescription.trim().toLowerCase()}|${params.condition}|${params.personaId}`;
+  for (const entry of activeRuns.values()) {
+    if (entry.signature === sig) return true;
+  }
+  return false;
+}
+
+export function isPlaywrightAvailable(): { available: boolean; executablePath: string | null } {
+  const candidates = [
+    process.env.PLAYWRIGHT_EXECUTABLE_PATH?.trim(),
+    '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ].filter((x): x is string => Boolean(x));
+
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return { available: true, executablePath: p };
+    }
+  }
+  return { available: false, executablePath: null };
+}
+
+export function subscribeToExperiment(experimentId: string, listener: StreamListener): () => void {
+  const entry = activeRuns.get(experimentId);
+  if (!entry) return () => {};
+  entry.listeners.add(listener);
+  return () => {
+    entry.listeners.delete(listener);
+  };
+}
+
+export function stopActiveExperiment(experimentId: string): boolean {
+  const entry = activeRuns.get(experimentId);
+  if (!entry) return false;
+  entry.abort.abort();
+  return true;
+}
+
+function emitEvent(experimentId: string, type: LiveStreamEvent['type'], payload: Record<string, unknown>): void {
+  const entry = activeRuns.get(experimentId);
+  if (!entry) return;
+  const ev: LiveStreamEvent = {
+    type,
+    experimentId,
+    payload,
+    timestamp: new Date().toISOString(),
+  };
+  for (const listener of entry.listeners) {
+    try {
+      listener(ev);
+    } catch {
+      // ignore closed stream
+    }
+  }
+}
+
+async function launchIsolatedBrowser(): Promise<Browser> {
+  const info = isPlaywrightAvailable();
+  return chromium.launch({
+    headless: true,
+    executablePath: info.executablePath || undefined,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-background-networking',
+      '--disable-default-apps',
+      '--disable-extensions',
+      '--disable-sync',
+    ],
+  });
+}
+
+export async function capturePageSnapshot(
+  page: Page,
+  options?: { httpStatus?: number | null },
+): Promise<PageSnapshot> {
+  const httpStatus = options?.httpStatus ?? null;
+  const extracted = await page.evaluate((currentHttpStatus: number | null) => {
+    const visibleText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+    const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
+      .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter((t) => t.length > 0 && t.length < 140)
+      .slice(0, 15);
+
+    const visibleErrors = Array.from(
+      document.querySelectorAll(
+        '[role="alert"], .error, .alert-error, .invalid-feedback, .form-error-feedback, [class*="error-feedback"], [class*="form-error"], [id*="formFeedback" i], [id*="error-msg" i]',
+      ),
+    )
+      .filter((el) => {
+        const s = window.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0 && r.height > 0;
+      })
+      .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .slice(0, 8);
+
+    const hasOpenModal = Array.from(
+      document.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"], .modal.show, .modal.open, .modal.active'),
+    ).some((el) => {
+      const s = window.getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0 && r.width > 0 && r.height > 0;
+    });
+
+    // Clear previous temporary ids
+    document.querySelectorAll('[data-sul-id]').forEach((el) => el.removeAttribute('data-sul-id'));
+
+    const interactiveNodes = Array.from(
+      document.querySelectorAll(
+        'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="searchbox"], [role="combobox"], [role="textbox"]',
+      ),
+    );
+
+    const candidates: Array<{
+      el: HTMLElement;
+      tag: string;
+      type?: string;
+      role?: string;
+      id?: string;
+      text: string;
+      placeholder?: string;
+      name?: string;
+      ariaLabel?: string;
+      title?: string;
+      href?: string;
+      options?: string[];
+      required?: boolean;
+      value?: string;
+      checked?: boolean;
+      disabled?: boolean;
+      isSearchControl: boolean;
+      priority: number;
+      inForm: boolean;
+      formId?: string;
+      inHeader: boolean;
+      inFooter: boolean;
+      inModal: boolean;
+      isBrandHomeLink: boolean;
+      isNewsletterInput: boolean;
+      containerHeading?: string;
+    }> = [];
+
+    for (const node of interactiveNodes) {
+      const el = node as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      const inputEl = el as HTMLInputElement;
+      if (tag === 'input' && inputEl.type === 'hidden') continue;
+
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+
+      let labelText = '';
+      if (inputEl.id) {
+        try {
+          const lbl = document.querySelector(`label[for="${CSS.escape(inputEl.id)}"]`);
+          if (lbl) labelText = (lbl.textContent || '').trim();
+        } catch {
+          // ignore malformed CSS id
+        }
+      }
+      if (!labelText) {
+        const wrappingLabel = el.closest('label');
+        if (wrappingLabel) labelText = (wrappingLabel.textContent || '').trim();
+      }
+
+      const idAttr = el.id || undefined;
+      const nameAttr = inputEl.name || undefined;
+      const placeholderAttr = inputEl.placeholder || undefined;
+      const ariaLabelAttr = el.getAttribute('aria-label') || undefined;
+      const titleAttr = el.getAttribute('title') || undefined;
+      const roleAttr = el.getAttribute('role') || undefined;
+      const explicitType = el.getAttribute('type') || undefined;
+
+      const formEl = el.closest('form') as HTMLFormElement | null;
+      const inForm = Boolean(formEl);
+      const formId = formEl?.id || formEl?.getAttribute('name') || undefined;
+      const inHeader = Boolean(el.closest('header, [role="banner"]'));
+      const inFooter = Boolean(el.closest('footer, [role="contentinfo"]'));
+      const inModal = Boolean(
+        el.closest('[role="dialog"], dialog[open], [aria-modal="true"], .modal.show, .modal.open, .modal.active'),
+      );
+
+      // Avoid treating standalone <button> elements outside any <form> as type="submit"
+      const typeAttr =
+        tag === 'button'
+          ? explicitType || (inForm ? 'submit' : 'button')
+          : inputEl.type || undefined;
+
+      const rawText = (
+        labelText ||
+        ariaLabelAttr ||
+        placeholderAttr ||
+        titleAttr ||
+        el.innerText ||
+        el.textContent ||
+        (tag === 'input' ? inputEl.value : '') ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 100);
+
+      const hrefAttr = tag === 'a' ? (el as HTMLAnchorElement).getAttribute('href') || undefined : undefined;
+      const isBrandHomeLink = Boolean(
+        tag === 'a' &&
+          inHeader &&
+          (el.classList.contains('brand-link') ||
+            el.classList.contains('logo') ||
+            Boolean(el.querySelector('.brand-name, .brand-badge, .logo')) ||
+            /^hub\s+/i.test(rawText)),
+      );
+
+      const containerEl = el.closest('article, .event-card, .card, .form-card, [role="dialog"], section');
+      const headingEl = containerEl?.querySelector('h1, h2, h3, h4');
+      const containerHeading = headingEl
+        ? (headingEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90) || undefined
+        : undefined;
+
+      const inSearchForm = Boolean(
+        el.closest('form[role="search"], form[name*="search" i], form[action*="/s" i], form[action*="search" i], [role="search"], #nav-search'),
+      );
+      const searchSignal = `${idAttr || ''} ${nameAttr || ''} ${placeholderAttr || ''} ${ariaLabelAttr || ''} ${titleAttr || ''} ${rawText}`;
+      const isSearchControl =
+        inSearchForm ||
+        typeAttr === 'search' ||
+        roleAttr === 'searchbox' ||
+        /twotabsearchtextbox|nav-search-submit|field-keywords|search-submit/i.test(searchSignal) ||
+        ((tag === 'input' || roleAttr === 'combobox') && /\bsearch\b/i.test(searchSignal)) ||
+        ((tag === 'button' || typeAttr === 'submit' || typeAttr === 'image') && /^(search|go)$/i.test(rawText.trim()));
+
+      const newsletterSignal = `${placeholderAttr || ''} ${nameAttr || ''} ${ariaLabelAttr || ''} ${rawText} ${formId || ''}`;
+      const isNewsletterInput = Boolean(
+        (tag === 'input' || tag === 'textarea') &&
+          !isSearchControl &&
+          (/newsletter|subscribe|mailing list/i.test(newsletterSignal) || (inFooter && !inModal)),
+      );
+
+      const isRequired = Boolean(inputEl.required || el.getAttribute('aria-required') === 'true');
+
+      const inProductCard = Boolean(
+        el.closest(
+          '[data-component-type="s-search-result"], div.s-result-item[data-asin], [itemtype*="Product"], [data-testid*="product"], .product-card, .product-item, .product-base, li.product-base, .product-wrapper, .thumbnail, article.product_pod, [data-id], [data-sku], [data-product-id]',
+        ),
+      );
+      let priority = 1;
+      if (isSearchControl && (tag === 'input' || roleAttr === 'searchbox' || roleAttr === 'combobox')) priority = 100;
+      else if (isSearchControl && (tag === 'button' || typeAttr === 'submit' || typeAttr === 'image' || roleAttr === 'button')) priority = 95;
+      else if (isNewsletterInput) priority = 15;
+      else if ((tag === 'input' || tag === 'textarea' || tag === 'select') && (inModal || inForm)) priority = isRequired ? 90 : 84;
+      else if (tag === 'input' || tag === 'textarea' || tag === 'select') priority = 80;
+      else if ((tag === 'button' || typeAttr === 'submit' || roleAttr === 'button') && (inModal || inForm)) priority = 75;
+      else if (tag === 'button' || roleAttr === 'button') priority = 60;
+      else if (tag === 'a' && inProductCard && rawText.length > 0 && !/add to (cart|basket|bag)|buy now|wishlist/i.test(rawText)) priority = 58;
+      else if (tag === 'a' && rawText.length > 0) priority = inFooter || isBrandHomeLink ? 12 : 25;
+
+      let options: string[] | undefined;
+      if (tag === 'select') {
+        options = Array.from((el as HTMLSelectElement).options)
+          .map((o) => o.text.trim())
+          .filter(Boolean)
+          .slice(0, 12);
+      }
+
+      candidates.push({
+        el,
+        tag,
+        type: typeAttr,
+        role: roleAttr,
+        id: idAttr,
+        text: rawText,
+        placeholder: placeholderAttr,
+        name: nameAttr,
+        ariaLabel: ariaLabelAttr,
+        title: titleAttr,
+        href: hrefAttr,
+        options,
+        required: isRequired,
+        value:
+          tag === 'input' || tag === 'textarea' || tag === 'select'
+            ? String(inputEl.value || '').slice(0, 80)
+            : undefined,
+        checked:
+          tag === 'input' && (typeAttr === 'checkbox' || typeAttr === 'radio')
+            ? Boolean(inputEl.checked)
+            : undefined,
+        disabled: Boolean(inputEl.disabled || el.getAttribute('aria-disabled') === 'true'),
+        isSearchControl,
+        priority,
+        inForm,
+        formId,
+        inHeader,
+        inFooter,
+        inModal,
+        isBrandHomeLink,
+        isNewsletterInput,
+        containerHeading,
+      });
+    }
+
+    // Sort highest-priority controls (search bar, form inputs, modals, buttons) ahead of nav/footer links
+    // so dense headers like Amazon never push key controls past the element cap.
+    candidates.sort((a, b) => b.priority - a.priority);
+    const topCandidates = candidates.slice(0, 90);
+
+    const elements = topCandidates.map((c, idx) => {
+      const refId = `el_${idx + 1}`;
+      c.el.setAttribute('data-sul-id', refId);
+      return {
+        refId,
+        tag: c.tag,
+        type: c.type,
+        role: c.role,
+        id: c.id,
+        text: c.text,
+        placeholder: c.placeholder,
+        name: c.name,
+        ariaLabel: c.ariaLabel,
+        title: c.title,
+        href: c.href,
+        options: c.options,
+        required: c.required,
+        value: c.value,
+        checked: c.checked,
+        disabled: c.disabled,
+        isSearchControl: c.isSearchControl,
+        priority: c.priority,
+        inForm: c.inForm,
+        formId: c.formId,
+        inHeader: c.inHeader,
+        inFooter: c.inFooter,
+        inModal: c.inModal,
+        isBrandHomeLink: c.isBrandHomeLink,
+        isNewsletterInput: c.isNewsletterInput,
+        containerHeading: c.containerHeading,
+      };
+    });
+
+    // Extract real visible product listings from search results (Amazon & common e-commerce DOM patterns)
+    const productListings: Array<{
+      title: string;
+      price?: string;
+      rating?: string;
+      reviews?: string;
+      description?: string;
+      href?: string;
+      detailLinkRefId?: string;
+    }> = [];
+    const seenTitles = new Set<string>();
+
+    const amazonCards = Array.from(
+      document.querySelectorAll('[data-component-type="s-search-result"], div.s-result-item[data-asin]'),
+    );
+    const semanticCards = amazonCards.length
+      ? []
+      : Array.from(
+          document.querySelectorAll(
+            '[itemtype*="Product"], [data-testid*="product"], .product-card, .product-item, .product-base, li.product-base, .product-wrapper, .thumbnail, article',
+          ),
+        );
+    const priceRe = /(?:₹|Rs\.?|\$|£|€)\s?\d[\d,.]*/;
+    const fallbackDataCards =
+      amazonCards.length || semanticCards.length
+        ? []
+        : Array.from(document.querySelectorAll('[data-id], [data-sku], [data-product-id], .card')).filter((el) => {
+            const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            return priceRe.test(txt) && txt.length >= 12 && txt.length <= 900 && Boolean(el.querySelector('a[href]'));
+          });
+
+    let cards = (amazonCards.length ? amazonCards : semanticCards.length ? semanticCards : fallbackDataCards).slice(0, 40);
+    // If semantic cards matched (e.g. <article> blog posts) without any prices, also try priced [data-id] / .card nodes
+    if (
+      cards.length > 0 &&
+      !amazonCards.length &&
+      !cards.some((c) => priceRe.test(c.textContent || ''))
+    ) {
+      const pricedFallback = Array.from(document.querySelectorAll('[data-id], [data-sku], [data-product-id], .card')).filter((el) => {
+        const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        return priceRe.test(txt) && txt.length >= 12 && txt.length <= 900 && Boolean(el.querySelector('a[href]'));
+      });
+      if (pricedFallback.length > 0) {
+        cards = pricedFallback.slice(0, 40);
+      }
+    }
+
+    const isDetailPagePath =
+      /\/(product|products|item|items|dp|gp\/product|catalogue|p)\/[^/]+/i.test(window.location.pathname) &&
+      !/\/(category|categories|search|collection|collections|page-\d+)\b/i.test(window.location.pathname);
+
+    if (!isDetailPagePath) {
+      for (const card of cards) {
+        if (productListings.length >= 20) break;
+        const asin = card.getAttribute('data-asin');
+        if (amazonCards.length && asin === '') continue;
+
+      const titleEl =
+        card.querySelector('h2 a span, h2 span, h2 a, h3 a, h3, [data-cy="title-recipe"], .product-title, .a-text-normal, a[title]') ||
+        null;
+      const visibleTitle = (titleEl?.textContent || '').replace(/\s+/g, ' ').trim();
+      const attrTitle = (
+        titleEl?.getAttribute?.('title') ||
+        titleEl?.closest?.('a[title]')?.getAttribute?.('title') ||
+        card.querySelector('h2 a[title], h3 a[title]')?.getAttribute?.('title') ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .trim();
+      const isTruncated = /(\.\.\.|…)$/.test(visibleTitle);
+      let titleText = (
+        attrTitle && (isTruncated || attrTitle.length > visibleTitle.length || !visibleTitle)
+          ? attrTitle
+          : visibleTitle || attrTitle
+      ).slice(0, 180);
+      if (!titleText || titleText.length < 4 || /^(view|buy|quick view|sponsored|deal|ad)$/i.test(titleText)) {
+        const links = Array.from(card.querySelectorAll('a[href]')) as HTMLAnchorElement[];
+        const bestLink = links
+          .map((a) => (a.getAttribute('title') || a.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter((t) => t.length >= 6 && !priceRe.test(t.slice(0, 6)) && !/^\d+(\.\d)?\s*\(/.test(t))
+          .sort((a, b) => b.length - a.length)[0];
+        const imgAlt = (card.querySelector('img[alt]')?.getAttribute('alt') || '').replace(/\s+/g, ' ').trim();
+        titleText = (bestLink || imgAlt || '').slice(0, 180);
+      }
+      if (!titleText || titleText.length < 4) continue;
+      const key = titleText.toLowerCase();
+      if (seenTitles.has(key)) continue;
+      seenTitles.add(key);
+
+      const cardText = (card.textContent || '').replace(/\s+/g, ' ').trim();
+      const priceEl = card.querySelector(
+        '.a-price .a-offscreen, .a-price-whole, .price_color, [class*="price_color"], [itemprop="price"], [class*="price"]',
+      );
+      const rawPriceText = (priceEl?.textContent || '').replace(/\s+/g, ' ').trim();
+      const cleanPriceMatch = rawPriceText.match(priceRe) || cardText.match(priceRe);
+      let priceText = cleanPriceMatch ? cleanPriceMatch[0].trim().slice(0, 24) : '';
+      if (!priceText && rawPriceText && /^\d[\d,.]*$/.test(rawPriceText)) {
+        priceText = rawPriceText.slice(0, 24);
+      }
+
+      const dataRatingEl = card.querySelector('[data-rating]');
+      const dataRatingAttr = dataRatingEl?.getAttribute('data-rating')?.trim() || '';
+      let ratingText = '';
+      if (/^[1-5](?:\.\d)?$/.test(dataRatingAttr)) {
+        ratingText = `${dataRatingAttr} out of 5`;
+      }
+      if (!ratingText) {
+        const ratingEl = card.querySelector('.a-icon-alt, [aria-label*="out of 5"], [class*="star-rating"], [class*="rating-star"]');
+        const candidate = (ratingEl?.textContent || ratingEl?.getAttribute('aria-label') || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 40);
+        if (candidate && !/^\d[\d,.]*k?\s*(reviews?|ratings?)$/i.test(candidate)) {
+          ratingText = candidate;
+        }
+        if (!ratingText && ratingEl) {
+          const cls = typeof ratingEl.className === 'string' ? ratingEl.className : '';
+          const wordMatch = cls.match(/\b(one|two|three|four|five)\b/i);
+          const wordMap: Record<string, string> = { one: '1', two: '2', three: '3', four: '4', five: '5' };
+          if (wordMatch) {
+            ratingText = `${wordMap[wordMatch[1].toLowerCase()]} out of 5`;
+          }
+        }
+      }
+      if (!ratingText) {
+        const compactRating = cardText.match(/\b([1-5](?:\.\d)?)\s*(?:★|out of 5|stars?|\(\s*\d[\d,.]*k?\s*\))/i);
+        if (compactRating) ratingText = `${compactRating[1]} out of 5`;
+      }
+
+      const reviewsEl = card.querySelector(
+        '[aria-label*="ratings" i], [aria-label*="reviews" i], .s-underline-text, [class*="review-count" i], [class*="reviews" i]',
+      );
+      let reviewsText = (reviewsEl?.getAttribute('aria-label') || reviewsEl?.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 36);
+      if (!reviewsText) {
+        const revMatch = cardText.match(/(\d[\d,.]*k?\s*(?:reviews?|ratings?)|\(\s*\d[\d,.]*k?\s*\))/i);
+        if (revMatch) reviewsText = revMatch[1].trim();
+      }
+
+      const linkEl = card.querySelector('h2 a[href], h3 a[href], a[title][href], a.title[href], a[href]') as HTMLAnchorElement | null;
+      const hrefVal = linkEl?.getAttribute('href') || undefined;
+      let detailLinkRefId = linkEl?.getAttribute('data-sul-id') || undefined;
+      if (!detailLinkRefId && linkEl) {
+        const innerTagged = linkEl.querySelector('[data-sul-id]');
+        detailLinkRefId = innerTagged?.getAttribute('data-sul-id') || undefined;
+      }
+
+      const descText = cardText
+        .replace(titleText, '')
+        .trim()
+        .slice(0, 160);
+
+        productListings.push({
+          title: titleText,
+          price: priceText || undefined,
+          rating: ratingText || undefined,
+          reviews: reviewsText || undefined,
+          description: descText || undefined,
+          href: hrefVal ? hrefVal.slice(0, 240) : undefined,
+          detailLinkRefId,
+        });
+      }
+    }
+
+    // Extract single product detail metadata ONLY when this page is genuinely a product detail view (not a multi-product grid)
+    let productDetail: ProductDetailInfo | null = null;
+    const boilerplateHeadingRe = /^(test sites|all products|home|shop|catalogue|catalog|store|welcome|products|laptops|computers|books|menu|search)$/i;
+    const isLikelyDetailUrl = /\/(product|products|item|items|dp|gp\/product|catalogue|p)\/[^/]+/i.test(window.location.pathname) &&
+      !/\/(category|categories|search|collection|collections|page-\d+)\b/i.test(window.location.pathname);
+    const hasSingleProductDom =
+      (productListings.length <= 1 || isLikelyDetailUrl) &&
+      Boolean(
+        isLikelyDetailUrl ||
+          document.querySelector('[itemtype*="schema.org/Product" i], .product_main, #productTitle, [data-testid="product-detail"]'),
+      );
+    if (hasSingleProductDom) {
+      const titleCandidates = Array.from(
+        document.querySelectorAll(
+          '.product_main h1, #productTitle, h1[itemprop="name"], [data-testid="product-title"], h4.title, .caption h4:not(.price), .caption h4 a[title], main h1, h1',
+        ),
+      );
+      let detailTitle = '';
+      for (const el of titleCandidates) {
+        const attrTitle = (el.getAttribute('title') || '').replace(/\s+/g, ' ').trim();
+        const textTitle = (el.textContent || '').replace(/\s+/g, ' ').trim();
+        const candidate = (textTitle.includes('...') || textTitle.includes('…')) && attrTitle ? attrTitle : (textTitle || attrTitle);
+        if (candidate.length >= 3 && !boilerplateHeadingRe.test(candidate.replace(/\s+/g, ' ').trim())) {
+          detailTitle = candidate.slice(0, 180);
+          break;
+        }
+      }
+      if (!detailTitle) {
+        const fallbackDocTitle = (document.title || '').split(/[|—–-]/)[0].replace(/\s+/g, ' ').trim();
+        if (fallbackDocTitle.length >= 3 && !boilerplateHeadingRe.test(fallbackDocTitle)) {
+          detailTitle = fallbackDocTitle.slice(0, 180);
+        }
+      }
+
+      const detailPriceEl = document.querySelector(
+        '.price_color, .a-price .a-offscreen, [itemprop="price"], [data-testid*="price"], .price, h4.price, [class*="product-price"], [class*="price_color"]',
+      );
+      const detailRawPrice = (detailPriceEl?.textContent || '').replace(/\s+/g, ' ').trim();
+      const detailPriceMatch = detailRawPrice.match(priceRe) || visibleText.match(priceRe);
+      const detailPrice = detailPriceMatch ? detailPriceMatch[0].trim().slice(0, 24) : undefined;
+
+      const detailRatingEl = document.querySelector('[data-rating], .a-icon-alt, [aria-label*="out of 5" i], [class*="star-rating"], [class*="rating-star"], [itemprop="ratingValue"]');
+      let detailRating = '';
+      if (detailRatingEl) {
+        const dataRating = (detailRatingEl.getAttribute('data-rating') || '').trim();
+        if (/^\d+(?:\.\d+)?$/.test(dataRating)) {
+          detailRating = `${dataRating} out of 5`;
+        } else {
+          const aria = (detailRatingEl.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+          const txt = (detailRatingEl.textContent || '').replace(/\s+/g, ' ').trim();
+          const rawCandidate = aria || txt;
+          if (rawCandidate && !/\breviews?\b/i.test(rawCandidate) && /\d/.test(rawCandidate)) {
+            detailRating = rawCandidate.slice(0, 40);
+          }
+          if (!detailRating) {
+            const cls = typeof detailRatingEl.className === 'string' ? detailRatingEl.className : '';
+            const wordMatch = cls.match(/\b(one|two|three|four|five)\b/i);
+            const wordMap: Record<string, string> = { one: '1', two: '2', three: '3', four: '4', five: '5' };
+            if (wordMatch) detailRating = `${wordMap[wordMatch[1].toLowerCase()]} out of 5`;
+          }
+        }
+      }
+      if (!detailRating) {
+        const ratingContainer = document.querySelector('.ratings, [itemprop="aggregateRating"], [class*="rating"]');
+        if (ratingContainer) {
+          const filledStars = Array.from(
+            ratingContainer.querySelectorAll('.ws-icon-star, [class*="icon-star"]'),
+          ).filter((s) => {
+            const c = typeof s.className === 'string' ? s.className : '';
+            return !/(?:empty|outline|-o\b|half|grey|gray|muted)/i.test(c);
+          });
+          if (filledStars.length >= 1 && filledStars.length <= 5) {
+            detailRating = `${filledStars.length} out of 5`;
+          }
+        }
+      }
+
+      const detailReviewsEl = document.querySelector(
+        '[data-testid*="review" i], [itemprop="reviewCount"], .review-count, .ratings, [class*="review-count" i], [aria-label*="reviews" i], [aria-label*="ratings" i]',
+      );
+      let detailReviews = (detailReviewsEl?.getAttribute('aria-label') || detailReviewsEl?.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 48);
+      if (detailReviews && !/\d/.test(detailReviews)) detailReviews = '';
+      if (!detailReviews) {
+        const revM = visibleText.match(/\b(\d[\d,.]*k?\s*(?:customer\s+)?(?:reviews?|ratings?))\b/i);
+        if (revM) detailReviews = revM[1].trim();
+      }
+
+      const detailDescEl = document.querySelector(
+        '[itemprop="description"], #product_description ~ p, #productDescription, .product-description, .description, [data-testid*="description" i]',
+      );
+      const detailDesc = (detailDescEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 260) || undefined;
+
+      const specRows = Array.from(
+        document.querySelectorAll('table.specs tr, table.table tr, main table tr, .specs li, [itemprop="additionalProperty"]'),
+      )
+        .map((r) => {
+          const th = r.querySelector('th');
+          const td = r.querySelector('td');
+          if (th && td) {
+            const k = (th.textContent || '').replace(/\s+/g, ' ').trim();
+            const v = (td.textContent || '').replace(/\s+/g, ' ').trim();
+            return k && v ? `${k}: ${v}` : `${k}${v}`;
+          }
+          return (r.textContent || '').replace(/\s+/g, ' ').trim();
+        })
+        .filter((t) => t.length >= 4 && t.length <= 120)
+        .slice(0, 8);
+      if (specRows.length === 0) {
+        const swatchGroup = document.querySelector('.swatches');
+        if (swatchGroup) {
+          const prevLabel = swatchGroup.previousElementSibling;
+          const labelTxt = (prevLabel?.textContent || 'Options').replace(/[:\s]+$/g, '').replace(/\s+/g, ' ').trim();
+          const vals = Array.from(swatchGroup.querySelectorAll('button, .swatch'))
+            .filter((b) => !b.classList.contains('disabled') && !b.hasAttribute('disabled'))
+            .map((b) => (b.textContent || b.getAttribute('value') || '').trim())
+            .filter(Boolean);
+          if (vals.length > 0) {
+            specRows.push(`${labelTxt}: ${vals.join(', ')}`.slice(0, 120));
+          }
+        }
+      }
+
+      if (detailTitle.length >= 3 && (detailPrice || detailDesc || detailReviews || specRows.length > 0 || isLikelyDetailUrl)) {
+        productDetail = {
+          url: window.location.href,
+          title: detailTitle,
+          price: detailPrice,
+          rating: detailRating || undefined,
+          reviews: detailReviews || undefined,
+          description: detailDesc,
+          specs: specRows.length > 0 ? specRows : undefined,
+        };
+      }
+    }
+
+    const lower = visibleText.toLowerCase();
+    const lowerTitle = (document.title || '').toLowerCase();
+    const lowerHeadings = headings.join(' ').toLowerCase();
+    const combinedText = `${lowerTitle} ${lowerHeadings} ${lower}`;
+    const hasAmazonCaptchaForm = Boolean(
+      document.querySelector('form[action*="validateCaptcha"], form[action*="/errors/validateCaptcha"]'),
+    );
+    const hasSubstantialAccessibleContent = elements.length >= 10 && visibleText.length >= 500;
+    const hasVisibleCaptchaIframe = Array.from(
+      document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .cf-turnstile'),
+    ).some((node) => {
+      const style = window.getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.width >= 100 && rect.height >= 40;
+    });
+    const htmlCommentBotNotice = (document.body?.innerHTML || '')
+      .slice(0, 600)
+      .toLowerCase()
+      .includes('to discuss automated access');
+
+    const titleSnippet = document.title ? `"${document.title}"` : '(empty title)';
+    const httpLabel = currentHttpStatus != null ? `HTTP ${currentHttpStatus}` : 'HTTP status unavailable';
+    const excerptSnippet = visibleText.slice(0, 180) || '(no visible text)';
+    const titleOrHeadingText = `${lowerTitle} ${lowerHeadings}`;
+    const maintenanceRe = /\b(site maintenance|under maintenance|scheduled maintenance|system maintenance|down for maintenance|currently under maintenance|we'll be back soon|we will be back soon|currently upgrading)\b/i;
+
+    let accessRestriction: {
+      kind: 'captcha_bot_protection' | 'maintenance_downtime' | 'waf_geo_block' | 'external_rate_limit' | 'http_error' | 'empty_inaccessible_page';
+      label: string;
+      reason: string;
+      evidence: string;
+      httpStatus?: number | null;
+    } | null = null;
+
+    if (
+      hasAmazonCaptchaForm ||
+      lower.includes('click the button below to continue shopping') ||
+      lower.includes('enter the characters you see below') ||
+      lower.includes("sorry, we just need to make sure you're not a robot") ||
+      htmlCommentBotNotice
+    ) {
+      accessRestriction = {
+        kind: 'captcha_bot_protection',
+        label: 'Access Verification / CAPTCHA',
+        reason: 'Target website served an automated bot-verification / CAPTCHA gate (validateCaptcha / "Continue shopping" challenge).',
+        evidence: `${httpLabel}, title=${titleSnippet}, controls=${elements.length}, excerpt="${excerptSnippet}"`,
+        httpStatus: currentHttpStatus,
+      };
+    } else if (hasVisibleCaptchaIframe && !hasSubstantialAccessibleContent) {
+      accessRestriction = {
+        kind: 'captcha_bot_protection',
+        label: 'Access Verification / CAPTCHA',
+        reason: 'Target website rendered a blocking third-party CAPTCHA verification widget.',
+        evidence: `${httpLabel}, title=${titleSnippet}, controls=${elements.length}, excerpt="${excerptSnippet}"`,
+        httpStatus: currentHttpStatus,
+      };
+    } else if (
+      elements.length <= 12 &&
+      visibleText.length < 1800 &&
+      (lower.includes('verify you are human') ||
+        lower.includes('unusual traffic') ||
+        lower.includes('checking your browser before accessing'))
+    ) {
+      accessRestriction = {
+        kind: 'captcha_bot_protection',
+        label: 'Access Verification / Bot Protection',
+        reason: 'Target website displayed an automated human-verification or traffic challenge screen.',
+        evidence: `${httpLabel}, title=${titleSnippet}, controls=${elements.length}, excerpt="${excerptSnippet}"`,
+        httpStatus: currentHttpStatus,
+      };
+    } else if (
+      (maintenanceRe.test(titleOrHeadingText) && elements.length <= 12) ||
+      (elements.length <= 8 && visibleText.length < 1800 && maintenanceRe.test(combinedText)) ||
+      (elements.length === 0 &&
+        visibleText.length < 320 &&
+        /\b(temporarily unavailable|service unavailable|oops!\s*something went wrong|please contact your administrator)\b/i.test(
+          combinedText,
+        ))
+    ) {
+      accessRestriction = {
+        kind: 'maintenance_downtime',
+        label: 'Site Maintenance / Downtime',
+        reason: `Target website returned a maintenance or temporary downtime page (${titleSnippet}) instead of the live application.`,
+        evidence: `${httpLabel}, title=${titleSnippet}, headings="${headings.join(' | ') || '(none)'}", controls=${elements.length}, excerpt="${excerptSnippet}"`,
+        httpStatus: currentHttpStatus,
+      };
+    } else if (
+      (elements.length <= 8 || /\b(access denied|request blocked)\b/i.test(titleOrHeadingText)) &&
+      ((/\baccess denied\b/i.test(combinedText) &&
+        (/\b(permission|reference #|edgesuite|akamai|forbidden|blocked)\b/i.test(combinedText) || elements.length <= 2)) ||
+        /\b(request blocked|not available in your country|not available in your region|geo-restricted|ddos protection by cloudflare|attention required! \| cloudflare|datadome|perimeterx)\b/i.test(
+          combinedText,
+        ))
+    ) {
+      accessRestriction = {
+        kind: 'waf_geo_block',
+        label: 'WAF / Access Restriction',
+        reason: `Target website blocked automated access via a WAF, firewall, or regional restriction screen (${titleSnippet}).`,
+        evidence: `${httpLabel}, title=${titleSnippet}, controls=${elements.length}, excerpt="${excerptSnippet}"`,
+        httpStatus: currentHttpStatus,
+      };
+    } else if (
+      currentHttpStatus === 429 ||
+      (elements.length <= 2 && /\b(retry\s+in\s+\d{1,2}\s*s|too many requests|rate limit(?:ed)?)\b/i.test(combinedText))
+    ) {
+      accessRestriction = {
+        kind: 'external_rate_limit',
+        label: 'External Website Rate Limit (HTTP 429)',
+        reason: 'Target website returned HTTP 429 (external rate limiting) and did not serve usable page content for automated inspection.',
+        evidence: `${httpLabel}, title=${titleSnippet}, controls=${elements.length}, excerpt="${excerptSnippet}"`,
+        httpStatus: currentHttpStatus ?? 429,
+      };
+    } else if (
+      currentHttpStatus != null &&
+      currentHttpStatus >= 400 &&
+      ([401, 403, 451, 500, 502, 503, 504].includes(currentHttpStatus) ||
+        (elements.length < 5 && visibleText.length < 400))
+    ) {
+      accessRestriction = {
+        kind: 'http_error',
+        label: `HTTP ${currentHttpStatus} Access Error`,
+        reason: `Target website returned HTTP ${currentHttpStatus} and did not serve usable page content for automated testing.`,
+        evidence: `${httpLabel}, title=${titleSnippet}, controls=${elements.length}, excerpt="${excerptSnippet}"`,
+        httpStatus: currentHttpStatus,
+      };
+    }
+
+    const blockReason = accessRestriction?.reason || null;
+    const hasCaptchaOrBlock = Boolean(accessRestriction);
+    const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
+    const hasLoginWall = hasPasswordInput && (lower.includes('sign in') || lower.includes('log in'));
+    const hasPaymentForm =
+      Boolean(document.querySelector('input[autocomplete="cc-number"], input[name*="card"]')) ||
+      (lower.includes('credit card') && lower.includes('cvv'));
+
+    return {
+      url: window.location.href,
+      title: document.title || '',
+      headings,
+      bodyExcerpt: visibleText.slice(0, 3200),
+      interactiveElements: elements as InteractiveElementInfo[],
+      productListings,
+      productDetail,
+      visibleErrors,
+      hasOpenModal,
+      hasCaptchaOrBlock,
+      blockReason,
+      accessRestriction,
+      httpStatus: currentHttpStatus,
+      hasLoginWall,
+      hasPaymentForm,
+      scrollY: Math.round(window.scrollY || 0),
+      scrollHeight: Math.round(document.documentElement.scrollHeight || 0),
+    };
+  }, httpStatus);
+
+  return extracted;
+}
+
+async function captureScreenshotDataUrl(page: Page): Promise<string | null> {
+  try {
+    const buf = await page.screenshot({
+      type: 'jpeg',
+      quality: 42,
+      fullPage: false,
+      timeout: 6000,
+    });
+    return `data:image/jpeg;base64,${buf.toString('base64')}`;
+  } catch {
+    return null;
+  }
+}
+
+export interface StartExperimentInput {
+  browserId: string;
+  websiteUrl: string;
+  isDemoTarget: boolean;
+  taskDescription: string;
+  condition: ExperimentCondition;
+  persona: Persona;
+  maxSteps: number;
+  notes: string;
+}
+
+export function startAutonomousExperiment(input: StartExperimentInput): {
+  ok: true;
+  experimentId: string;
+} | {
+  ok: false;
+  error: string;
+  statusCode: number;
+} {
+  if (activeRuns.size >= MAX_CONCURRENT_SESSIONS) {
+    return {
+      ok: false,
+      statusCode: 429,
+      error: `Maximum concurrent browser sessions (${MAX_CONCURRENT_SESSIONS}) are currently active. Please wait for an experiment to finish.`,
+    };
+  }
+
+  const sig = `${input.browserId}|${input.websiteUrl.trim().toLowerCase()}|${input.taskDescription.trim().toLowerCase()}|${input.condition}|${input.persona.id}`;
+  const experimentId = `exp_${crypto.randomBytes(8).toString('hex')}`;
+  const abort = new AbortController();
+  activeRuns.set(experimentId, { abort, listeners: new Set(), signature: sig });
+
+  const activeCooldown = isGeminiKeyConfigured() ? getActiveGeminiCooldown() : { active: false, retryWindow: null, remainingMs: 0, reason: null };
+  const initialMode: ExecutionMode = !isGeminiKeyConfigured() || activeCooldown.active ? 'fallback' : 'gemini';
+  const initialReason = !isGeminiKeyConfigured()
+    ? 'GEMINI_API_KEY is not configured; using clearly labelled deterministic fallback.'
+    : activeCooldown.active
+      ? `Gemini HTTP 429 cooldown active (${activeCooldown.retryWindow} remaining). Starting directly in Deterministic Fallback without making wasted API calls.`
+      : null;
+
+  insertExperimentSkeleton({
+    id: experimentId,
+    browserId: input.browserId,
+    websiteUrl: input.websiteUrl,
+    isDemoTarget: input.isDemoTarget,
+    taskDescription: input.taskDescription,
+    condition: input.condition,
+    personaId: input.persona.id,
+    personaSnapshot: input.persona,
+    maxSteps: input.maxSteps,
+    notes: input.notes,
+    status: 'running',
+    executionMode: initialMode,
+    executionModeReason: initialReason,
+    aiModel: getConfiguredModel(),
+    startedAt: new Date().toISOString(),
+  });
+
+  // Execute asynchronously so HTTP returns promptly for live streaming / polling
+  void executeExperimentLoop(experimentId, input, initialMode, initialReason, abort.signal).finally(() => {
+    activeRuns.delete(experimentId);
+  });
+
+  return { ok: true, experimentId };
+}
+
+async function executeExperimentLoop(
+  experimentId: string,
+  input: StartExperimentInput,
+  initialMode: ExecutionMode,
+  initialReason: string | null,
+  signal: AbortSignal,
+): Promise<void> {
+  const startTime = Date.now();
+  const sessionDeadlineAtMs = startTime + SESSION_TIMEOUT_MS;
+  let browser: Browser | null = null;
+  let context: BrowserContext | null = null;
+  const recordedActions: ExperimentAction[] = [];
+  let executionMode: ExecutionMode = initialMode;
+  let executionModeReason: string | null = initialReason;
+  let finalStatus: ExperimentStatus = 'incomplete';
+  let completionEvidence: string | null = null;
+  let stopReason: string | null = null;
+  let accessRestriction: AccessRestrictionInfo | null = null;
+  let finalScreenshotRef: string | null = null;
+  let retries = 0;
+  let geminiActionCount = 0;
+  let consecutiveGeminiFailures = 0;
+  let geminiCircuitOpen = initialMode === 'fallback';
+  let personaInstructionsSentCount = 0;
+  let personaBehaviorSignalsCount = 0;
+  let personaActionsObservedCount = 0;
+  let e3ConstraintsSentCount = 0;
+  let e3BehaviorSignalsCount = 0;
+  const personaBehaviorNotes: string[] = [];
+  const e3ConstraintNotes: string[] = [];
+  let fallbackReasonFirst: string | null = initialReason;
+  const activeCooldownAtStart = getActiveGeminiCooldown();
+  let geminiRateLimited = activeCooldownAtStart.active;
+  const geminiLatencies: number[] = [];
+  const observedProducts: ObservedProductRecord[] = [];
+  let rateLimitRetryCount = 0;
+  let productDetailRateLimited = false;
+  let lastHealthyListings: ProductListingInfo[] = [];
+  let lastHealthyListingsUrl: string | null = null;
+  const taskIntent = detectTaskIntent(input.taskDescription);
+  const executionTrace: ExecutionTrace = {
+    geminiConfigured: isGeminiKeyConfigured(),
+    geminiModel: getConfiguredModel(),
+    geminiCallsAttempted: 0,
+    geminiCallsSucceeded: 0,
+    geminiActionDecisions: 0,
+    geminiEvaluationUsed: false,
+    fallbackActionDecisions: 0,
+    browserLayerStops: 0,
+    captchaDetectedBy: null,
+    accessRestrictionKind: null,
+    personaInjectedToGemini: false,
+    personaInstructionsSent: input.condition === 'E1' ? null : false,
+    personaInstructionsSentCount: 0,
+    personaReasoningObserved: false,
+    personaActionsObserved: false,
+    personaActionsObservedCount: 0,
+    personaBehaviorVerified: input.condition === 'E1' ? 'not_applicable' : 'unverified',
+    personaBehaviorNotes: [],
+    e3ConstraintsSent: input.condition === 'E3' ? false : null,
+    e3ConstraintsVerified: input.condition === 'E3' ? 'not_applied' : 'not_applicable',
+    e3ConstraintNotes: [],
+    systemPromptDigest: null,
+    evaluationSource: 'unknown',
+    infoExtraction: null,
+    fallbackCategory: activeCooldownAtStart.active ? 'rate_limit' : !isGeminiKeyConfigured() ? 'unconfigured' : 'none',
+    fallbackReason: initialReason,
+    personaExcludedFromComparison: false,
+    personaExclusionReason: null,
+    personaCode: input.persona.code,
+    conditionApplied: input.condition,
+    lastApiStatus: (activeCooldownAtStart.active ? 'rate_limited' : 'not_called') as GeminiApiStatus,
+    lastApiError: activeCooldownAtStart.active ? activeCooldownAtStart.reason : null,
+    retryWindow: activeCooldownAtStart.active ? activeCooldownAtStart.retryWindow : null,
+    avgGeminiLatencyMs: null,
+    validationRejections: 0,
+    searchExecutions: 0,
+    taskIntent: taskIntent.kind,
+    observedProductsCount: 0,
+    detailPagesInspectedCount: 0,
+    listingLevelProductsCount: 0,
+    listingLevelEvidence: null,
+    productDetailRateLimited: false,
+    rateLimitRetryCount: 0,
+  };
+
+  const boilerplateTitleRe = /^(test sites|all products|home|shop|catalogue|catalog|store|welcome|products|laptops|computers|books|menu|search)$/i;
+  const recordObservedProductDetail = (detail: ProductDetailInfo | null | undefined, pageDisplayUrl: string) => {
+    if (!detail || !detail.title) return;
+    const normUrl = pageDisplayUrl.split('#')[0].replace(/\/+$/, '').toLowerCase();
+    const normTitle = detail.title.trim().toLowerCase();
+    const existing = observedProducts.find((p) => {
+      const pUrl = p.url.split('#')[0].replace(/\/+$/, '').toLowerCase();
+      if (normUrl && pUrl && pUrl === normUrl) return true;
+      if (!normUrl && normTitle.length >= 6 && !boilerplateTitleRe.test(normTitle)) {
+        return p.title.trim().toLowerCase() === normTitle;
+      }
+      return false;
+    });
+    if (existing) {
+      if (!existing.price && detail.price) existing.price = detail.price;
+      if (!existing.rating && detail.rating) existing.rating = detail.rating;
+      if (!existing.reviews && detail.reviews) existing.reviews = detail.reviews;
+      if (!existing.description && detail.description) existing.description = detail.description;
+      if ((!existing.specs || existing.specs.length === 0) && detail.specs?.length) existing.specs = detail.specs;
+      return;
+    }
+    observedProducts.push({
+      url: pageDisplayUrl,
+      title: detail.title,
+      price: detail.price,
+      rating: detail.rating,
+      reviews: detail.reviews,
+      description: detail.description,
+      specs: detail.specs,
+      source: 'detail_page',
+    });
+  };
+
+  const pushAction = (action: ExperimentAction) => {
+    recordedActions.push(action);
+    appendExperimentAction(experimentId, action);
+    const total = recordedActions.length;
+    const succ = recordedActions.filter((a) => a.status === 'success').length;
+    const fail = recordedActions.filter((a) => a.status === 'failed').length;
+    const rate = total > 0 ? Number(((succ / total) * 100).toFixed(1)) : 0;
+    if (action.screenshotRef) finalScreenshotRef = action.screenshotRef;
+
+    updateExperimentProgress(experimentId, {
+      executionMode,
+      executionModeReason,
+      totalActions: total,
+      successfulActions: succ,
+      failedActions: fail,
+      retries,
+      actionSuccessRate: rate,
+      executionTimeMs: Date.now() - startTime,
+      finalScreenshotRef,
+    });
+    emitEvent(experimentId, 'action', { action, executionMode, actionSuccessRate: rate });
+  };
+
+  try {
+    emitEvent(experimentId, 'status', { status: 'running', executionMode, message: 'Launching isolated Chromium browser context...' });
+
+    browser = await launchIsolatedBrowser();
+    context = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+      userAgent: 'SyntheticUserLab/1.0 (Academic Usability Research Bot)',
+      ignoreHTTPSErrors: false,
+    });
+    context.setDefaultTimeout(12000);
+
+    let page = await context.newPage();
+    const tabStack: Page[] = [];
+    const rateLimitRetriedHosts = new Set<string>();
+    const confirmedRateLimitedHosts = new Set<string>();
+
+    // Track main-frame HTTP status codes and Retry-After header across active tabs
+    let lastHttpStatus: number | null = null;
+    let lastRetryAfterSec: number | null = null;
+    const recentDialogs: string[] = [];
+
+    const attachActivePageListeners = (target: Page) => {
+      target.on('response', (resp) => {
+        try {
+          if (target === page && resp.request().isNavigationRequest() && resp.frame() === target.mainFrame()) {
+            lastHttpStatus = resp.status();
+            const ra = resp.headers()['retry-after'];
+            if (ra && /^\d+$/.test(ra.trim())) {
+              lastRetryAfterSec = Number(ra.trim());
+            } else if (resp.status() !== 429) {
+              lastRetryAfterSec = null;
+            }
+          }
+        } catch {
+          // ignore detached frame events
+        }
+      });
+      target.on('dialog', async (dialog) => {
+        const msg = dialog.message().replace(/\s+/g, ' ').trim().slice(0, 220);
+        recentDialogs.push(`Browser dialog (${dialog.type()}): "${msg}"`);
+        await dialog.dismiss().catch(() => {});
+      });
+    };
+    attachActivePageListeners(page);
+
+    const isShopSmartRun = input.isDemoTarget && isDemoShopSmartUrl(input.websiteUrl);
+    const isCampusDemoRun = input.isDemoTarget && !isShopSmartRun;
+    const demoOrigin = isShopSmartRun
+      ? 'https://shopsmart.synthetic-lab.invalid'
+      : 'https://campusconnect.synthetic-lab.invalid';
+    const demoDisplayOrigin = isShopSmartRun ? 'demo://shopsmart' : 'demo://campusconnect';
+
+    // Context-level route handler: Serve built-in sandbox demo targets safely, and SSRF-guard ALL tabs/popups
+    await context.route('**/*', async (route) => {
+      const reqUrl = route.request().url();
+      if (
+        isCampusDemoRun &&
+        (reqUrl.startsWith('https://campusconnect.synthetic-lab.invalid') || reqUrl.startsWith('demo://campusconnect'))
+      ) {
+        const subPath =
+          reqUrl
+            .replace(/^https:\/\/campusconnect\.synthetic-lab\.invalid/i, '')
+            .replace(/^demo:\/\/campusconnect/i, '') || '/';
+        const rendered = renderCampusConnectPage(subPath);
+        await route.fulfill({
+          status: rendered.status,
+          contentType: rendered.contentType,
+          body: rendered.body.replaceAll('demo://campusconnect', 'https://campusconnect.synthetic-lab.invalid'),
+        });
+        return;
+      }
+      if (
+        isShopSmartRun &&
+        (reqUrl.startsWith('https://shopsmart.synthetic-lab.invalid') || reqUrl.startsWith('demo://shopsmart'))
+      ) {
+        const subPath =
+          reqUrl
+            .replace(/^https:\/\/shopsmart\.synthetic-lab\.invalid/i, '')
+            .replace(/^demo:\/\/shopsmart/i, '') || '/';
+        const rendered = renderShopSmartPage(subPath);
+        await route.fulfill({
+          status: rendered.status,
+          contentType: rendered.contentType,
+          body: rendered.body.replaceAll('demo://shopsmart', 'https://shopsmart.synthetic-lab.invalid'),
+        });
+        return;
+      }
+      if (reqUrl.startsWith('http://') || reqUrl.startsWith('https://')) {
+        const check = await validatePublicUrl(reqUrl, { skipDns: false });
+        if (!check.valid) {
+          await route.abort('blockedbyclient');
+          return;
+        }
+        await route.continue();
+        return;
+      }
+      if (reqUrl === 'about:blank' || reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+        await route.continue();
+        return;
+      }
+      await route.abort('blockedbyclient');
+    });
+
+    // Initial navigation
+    const navStart = Date.now();
+    try {
+      const navResp = input.isDemoTarget || isDemoCampusConnectUrl(input.websiteUrl) || isDemoShopSmartUrl(input.websiteUrl)
+        ? await page.goto(`${demoOrigin}/`, {
+            waitUntil: 'domcontentloaded',
+            timeout: 12000,
+          })
+        : await page.goto(input.websiteUrl, { waitUntil: 'domcontentloaded', timeout: 22000 });
+      if (navResp) lastHttpStatus = navResp.status();
+      await page.waitForTimeout(input.isDemoTarget || isDemoCampusConnectUrl(input.websiteUrl) || isDemoShopSmartUrl(input.websiteUrl) ? 300 : 900);
+
+      const shot = await captureScreenshotDataUrl(page);
+      pushAction({
+        actionNumber: 1,
+        actionType: 'navigate',
+        targetElement: input.websiteUrl,
+        reasoningSummary: `Opened target URL in an isolated Chromium viewport to begin ${input.condition} evaluation.`,
+        observation: `Loaded "${await page.title()}" (HTTP ${lastHttpStatus ?? 'unknown'}, ${input.isDemoTarget ? demoDisplayOrigin : page.url()}).`,
+        status: 'success',
+        decisionSource: 'browser_layer',
+        timestamp: new Date().toISOString(),
+        pageUrl: input.isDemoTarget ? demoDisplayOrigin : page.url(),
+        pageTitle: await page.title(),
+        screenshotRef: shot,
+        durationMs: Date.now() - navStart,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Navigation failed';
+      pushAction({
+        actionNumber: 1,
+        actionType: 'navigate',
+        targetElement: input.websiteUrl,
+        reasoningSummary: 'Attempted initial navigation to target website.',
+        observation: 'Browser failed to load the target website.',
+        status: 'failed',
+        timestamp: new Date().toISOString(),
+        pageUrl: input.websiteUrl,
+        errorDetails: msg.slice(0, 300),
+        durationMs: Date.now() - navStart,
+      });
+      finalStatus = 'failed';
+      stopReason = `Initial navigation failed: ${msg.slice(0, 220)}`;
+      throw new Error(stopReason);
+    }
+
+    // Track repeated signatures for loop detection & bounded DOM recovery attempts
+    const recentSignatures: string[] = [];
+    let domRecoveryAttempts = 0;
+
+    for (let step = 2; step <= input.maxSteps + 1; step++) {
+      if (signal.aborted) {
+        finalStatus = 'stopped';
+        stopReason = 'Experiment stopped manually by user.';
+        break;
+      }
+      if (Date.now() - startTime > SESSION_TIMEOUT_MS) {
+        finalStatus = 'timed_out';
+        stopReason = `Session exceeded maximum allowed execution timeout (${Math.round(SESSION_TIMEOUT_MS / 1000)}s).`;
+        break;
+      }
+
+      const stepStart = Date.now();
+      let snapshot = await capturePageSnapshot(page, { httpStatus: lastHttpStatus });
+      // Bounded recovery re-inspection when a dynamic page has not yet rendered controls
+      if (!snapshot.hasCaptchaOrBlock && snapshot.interactiveElements.length < 2 && domRecoveryAttempts < 2) {
+        domRecoveryAttempts += 1;
+        await page.waitForTimeout(1200);
+        await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+        snapshot = await capturePageSnapshot(page, { httpStatus: lastHttpStatus });
+      }
+
+      // After bounded DOM recovery, classify completely blank / unrendered pages explicitly as empty/inaccessible
+      if (
+        !snapshot.hasCaptchaOrBlock &&
+        snapshot.interactiveElements.length === 0 &&
+        snapshot.bodyExcerpt.trim().length < 100
+      ) {
+        const evidence = `HTTP ${lastHttpStatus ?? 'unknown'}, title="${snapshot.title || '(empty)'}", controls=0, bodyChars=${snapshot.bodyExcerpt.trim().length}, excerpt="${snapshot.bodyExcerpt.trim() || '(empty body)'}"`;
+        const reason = `Target page rendered empty or inaccessible content after ${domRecoveryAttempts} recovery check(s) (0 interactive controls, ${snapshot.bodyExcerpt.trim().length} visible text characters).`;
+        snapshot.hasCaptchaOrBlock = true;
+        snapshot.blockReason = reason;
+        snapshot.accessRestriction = {
+          kind: 'empty_inaccessible_page',
+          label: 'Empty / Inaccessible Page',
+          reason,
+          evidence,
+          httpStatus: lastHttpStatus,
+        };
+      }
+
+      const displayUrl = input.isDemoTarget
+        ? snapshot.url.replace(demoOrigin, demoDisplayOrigin)
+        : snapshot.url;
+      snapshot.url = displayUrl;
+
+      // Single respectful per-host cooldown retry when a target server returns HTTP 429 / "Retry in Xs"
+      // (Never retries CAPTCHAs, WAF blocks, or login walls; never retries additional product URLs after confirmed HTTP 429.)
+      const looksLikeRateLimitPage = isRateLimitResponse({
+        httpStatus: lastHttpStatus,
+        bodyExcerpt: snapshot.bodyExcerpt,
+        interactiveElementCount: snapshot.interactiveElements.length,
+        accessRestriction: snapshot.accessRestriction,
+      });
+      if (!input.isDemoTarget && looksLikeRateLimitPage && !signal.aborted) {
+        const hostKey = extractRateLimitOriginKey(displayUrl);
+        if (
+          !rateLimitRetriedHosts.has(hostKey) &&
+          rateLimitRetryCount < 1 &&
+          Date.now() + 8000 < sessionDeadlineAtMs
+        ) {
+          rateLimitRetriedHosts.add(hostKey);
+          rateLimitRetryCount += 1;
+          executionTrace.rateLimitRetryCount = rateLimitRetryCount;
+          const bodyRetryMatch = `${snapshot.bodyExcerpt} ${snapshot.accessRestriction?.evidence || ''}`.match(/\bretry\s+in\s+(\d{1,2})\s*s/i);
+          const requestedSec = lastRetryAfterSec ?? (bodyRetryMatch ? Number(bodyRetryMatch[1]) : 3);
+          const waitMs = Math.min(6000, Math.max(3000, (Number.isFinite(requestedSec) ? requestedSec : 3) * 1000 + 500));
+          await page.waitForTimeout(waitMs);
+          if (signal.aborted) {
+            finalStatus = 'stopped';
+            stopReason = 'Experiment stopped manually by user during HTTP 429 cooldown.';
+            break;
+          }
+          const retryResp = await page.reload({ waitUntil: 'domcontentloaded', timeout: 18000 }).catch(() => null);
+          if (retryResp) lastHttpStatus = retryResp.status();
+          await page.waitForTimeout(900);
+          snapshot = await capturePageSnapshot(page, { httpStatus: lastHttpStatus });
+          snapshot.url = page.url();
+        }
+
+        const stillRateLimited = isRateLimitResponse({
+          httpStatus: lastHttpStatus,
+          bodyExcerpt: snapshot.bodyExcerpt,
+          interactiveElementCount: snapshot.interactiveElements.length,
+          accessRestriction: snapshot.accessRestriction,
+        });
+        if (stillRateLimited) {
+          confirmedRateLimitedHosts.add(hostKey);
+          const isDetailAttempt =
+            tabStack.length > 0 ||
+            lastHealthyListings.length > 0 ||
+            /\/(product|products|item|items|dp|gp\/product|catalogue|p)\/[^/]+/i.test(displayUrl);
+          if (isDetailAttempt) {
+            productDetailRateLimited = true;
+            executionTrace.productDetailRateLimited = true;
+          }
+
+          const listingInfo = formatListingLevelEvidence(lastHealthyListings, 5);
+          executionTrace.detailPagesInspectedCount = observedProducts.filter((p) => p.source === 'detail_page').length;
+          executionTrace.observedProductsCount = executionTrace.detailPagesInspectedCount;
+          executionTrace.listingLevelProductsCount = listingInfo.count;
+          executionTrace.listingLevelEvidence = listingInfo.summary || null;
+
+          // Capture screenshot from the rate-limited page first, then close stray popup tabs cleanly
+          const shot = await captureScreenshotDataUrl(page);
+          const detailEvidence =
+            snapshot.accessRestriction?.evidence ||
+            `HTTP ${lastHttpStatus ?? 429}, title="${snapshot.title || '(empty)'}", excerpt="${snapshot.bodyExcerpt.slice(0, 180)}"`;
+          if (tabStack.length > 0) {
+            const closingTab = page;
+            page = tabStack.pop()!;
+            closingTab.removeAllListeners();
+            await closingTab.close().catch(() => {});
+          }
+
+          const reasonText =
+            isDetailAttempt && listingInfo.count > 0
+              ? `Search results loaded successfully (${listingInfo.count} listing(s) preserved from ${lastHealthyListingsUrl || 'search results'} as listing-level evidence), but opening product detail page(s) returned HTTP 429 (external website rate limiting) after ${rateLimitRetryCount} cooldown retry. Stopped safely without retrying additional product links or bypassing rate limits.`
+              : `Target website returned HTTP 429 (external website rate limiting) after ${rateLimitRetryCount} cooldown retry. Stopped safely without retrying additional pages or bypassing rate limits.`;
+          const combinedEvidence =
+            isDetailAttempt && listingInfo.count > 0
+              ? `${detailEvidence} | Verified detail pages inspected: ${executionTrace.detailPagesInspectedCount}. Preserved listing-level evidence (NOT detail-page inspections): ${listingInfo.summary}`
+              : `${detailEvidence} | Verified detail pages inspected: ${executionTrace.detailPagesInspectedCount}.`;
+
+          accessRestriction = {
+            kind: 'external_rate_limit',
+            label: 'External Website Rate Limit (HTTP 429)',
+            reason: reasonText,
+            evidence: combinedEvidence,
+            httpStatus: lastHttpStatus ?? 429,
+          };
+          executionTrace.browserLayerStops += 1;
+          executionTrace.accessRestrictionKind = 'external_rate_limit';
+
+          pushAction({
+            actionNumber: step,
+            actionType: 'stop',
+            targetElement: 'External Website Rate Limit (HTTP 429)',
+            reasoningSummary: `${reasonText} Access restrictions and rate limits are never bypassed, and unvisited product detail pages are never fabricated.`,
+            observation: combinedEvidence,
+            status: 'blocked',
+            decisionSource: 'browser_layer',
+            timestamp: new Date().toISOString(),
+            pageUrl: displayUrl,
+            pageTitle: snapshot.title,
+            screenshotRef: shot,
+            errorDetails: reasonText,
+            durationMs: Date.now() - stepStart,
+          });
+          finalStatus = 'blocked';
+          completionEvidence = null;
+          stopReason = reasonText;
+          break;
+        }
+      }
+
+      // Safety & access-restriction checks before asking agent to interact
+      if (snapshot.hasCaptchaOrBlock || snapshot.accessRestriction) {
+        const shot = await captureScreenshotDataUrl(page);
+        const restriction = snapshot.accessRestriction;
+        const label = restriction?.label || 'Access Verification / CAPTCHA';
+        const detail = restriction?.reason || snapshot.blockReason || 'Website displayed CAPTCHA or access restriction gate.';
+        const evidence =
+          restriction?.evidence ||
+          `HTTP ${lastHttpStatus ?? 'unknown'}, title="${snapshot.title || '(empty)'}", excerpt="${snapshot.bodyExcerpt.slice(0, 200)}"`;
+        accessRestriction = restriction || {
+          kind: 'captcha_bot_protection',
+          label,
+          reason: detail,
+          evidence,
+          httpStatus: lastHttpStatus,
+        };
+        executionTrace.browserLayerStops += 1;
+        executionTrace.accessRestrictionKind = accessRestriction.kind;
+        if (accessRestriction.kind === 'captcha_bot_protection') {
+          executionTrace.captchaDetectedBy = 'browser_layer';
+        }
+        pushAction({
+          actionNumber: step,
+          actionType: 'stop',
+          targetElement: label,
+          reasoningSummary: `${detail} Stopping safely per research integrity policy — access restrictions, maintenance screens, and bot protections are never bypassed, and product data is never fabricated.`,
+          observation: evidence,
+          status: 'blocked',
+          decisionSource: 'browser_layer',
+          timestamp: new Date().toISOString(),
+          pageUrl: displayUrl,
+          pageTitle: snapshot.title,
+          screenshotRef: shot,
+          errorDetails: detail,
+          durationMs: Date.now() - stepStart,
+        });
+        finalStatus = 'blocked';
+        stopReason = `${label}: ${detail} (${evidence})`;
+        break;
+      }
+
+      if (snapshot.hasPaymentForm) {
+        const shot = await captureScreenshotDataUrl(page);
+        pushAction({
+          actionNumber: step,
+          actionType: 'stop',
+          targetElement: 'Payment Form',
+          reasoningSummary: 'Detected credit card/payment form. Stopping safely — real payments are never submitted.',
+          observation: 'Payment input detected on current page.',
+          status: 'blocked',
+          timestamp: new Date().toISOString(),
+          pageUrl: displayUrl,
+          pageTitle: snapshot.title,
+          screenshotRef: shot,
+          errorDetails: 'Stopped safely before payment entry.',
+          durationMs: Date.now() - stepStart,
+        });
+        finalStatus = 'blocked';
+        stopReason = 'Target workflow reached a payment form. Stopped safely.';
+        break;
+      }
+
+      if (snapshot.hasLoginWall && /login|account|sign in/i.test(snapshot.bodyExcerpt) && !input.isDemoTarget) {
+        const shot = await captureScreenshotDataUrl(page);
+        pushAction({
+          actionNumber: step,
+          actionType: 'stop',
+          targetElement: 'Authentication Wall',
+          reasoningSummary: 'Detected authentication/password gate. Stopping safely — credentials are never bypassed.',
+          observation: 'Password sign-in form encountered.',
+          status: 'blocked',
+          timestamp: new Date().toISOString(),
+          pageUrl: displayUrl,
+          pageTitle: snapshot.title,
+          screenshotRef: shot,
+          errorDetails: 'Authentication required to proceed.',
+          durationMs: Date.now() - stepStart,
+        });
+        finalStatus = 'blocked';
+        stopReason = 'Website requires login/authentication to proceed. Stopped safely.';
+        break;
+      }
+
+      if (snapshot.productListings && snapshot.productListings.length > 0 && (lastHttpStatus == null || lastHttpStatus < 400)) {
+        lastHealthyListings = snapshot.productListings.slice(0, 12);
+        lastHealthyListingsUrl = displayUrl;
+      }
+
+      if (snapshot.productDetail) {
+        recordObservedProductDetail(snapshot.productDetail, displayUrl);
+      }
+
+      const decision = await decideNextAgentAction({
+        taskDescription: input.taskDescription,
+        condition: input.condition,
+        persona: input.persona,
+        snapshot,
+        history: recordedActions,
+        stepNumber: step - 1,
+        maxSteps: input.maxSteps,
+        forceFallback: geminiCircuitOpen || geminiRateLimited,
+        observedProducts,
+        deadlineAtMs: sessionDeadlineAtMs,
+        signal,
+      });
+
+      if (signal.aborted) {
+        finalStatus = 'stopped';
+        stopReason = 'Experiment stopped manually by user while awaiting Gemini decision.';
+        break;
+      }
+
+      if (decision.apiMeta?.attempted) {
+        executionTrace.geminiCallsAttempted += 1;
+        executionTrace.lastApiStatus = decision.apiMeta.status;
+        executionTrace.lastApiError = decision.apiMeta.error;
+        if (decision.apiMeta.retryWindow) {
+          executionTrace.retryWindow = decision.apiMeta.retryWindow;
+        }
+        if (decision.apiMeta.status === 'rate_limited') {
+          geminiRateLimited = true;
+          geminiCircuitOpen = true;
+        } else if (decision.apiMeta.status === 'auth_error') {
+          geminiCircuitOpen = true;
+        }
+        if (decision.apiMeta.succeeded) {
+          executionTrace.geminiCallsSucceeded += 1;
+          consecutiveGeminiFailures = 0;
+          if (decision.apiMeta.latencyMs != null) geminiLatencies.push(decision.apiMeta.latencyMs);
+        } else {
+          consecutiveGeminiFailures += 1;
+          if (consecutiveGeminiFailures >= MAX_CONSECUTIVE_GEMINI_FAILURES) {
+            geminiCircuitOpen = true;
+          }
+        }
+      }
+      if (decision.validationRejected) {
+        executionTrace.validationRejections += 1;
+      }
+
+      if (decision.executionMode === 'gemini') {
+        geminiActionCount += 1;
+        executionTrace.geminiActionDecisions += 1;
+        if (decision.systemPromptDigest && !executionTrace.systemPromptDigest) {
+          executionTrace.systemPromptDigest = decision.systemPromptDigest;
+        }
+        if (input.condition === 'E2' || input.condition === 'E3') {
+          if (decision.personaInjected) {
+            personaInstructionsSentCount += 1;
+            executionTrace.personaInjectedToGemini = true;
+            executionTrace.personaInstructionsSent = true;
+          }
+          if (input.condition === 'E3' && decision.e3ConstraintsApplied) {
+            e3ConstraintsSentCount += 1;
+            executionTrace.e3ConstraintsSent = true;
+          }
+          // Strictly validate grounded persona/E3 evidence from Gemini's explicit fields — never generic filler
+          if (isGroundedPersonaNote(decision.personaBehaviorNote, input.persona)) {
+            personaBehaviorSignalsCount += 1;
+            if (decision.actionType !== 'stop') {
+              personaActionsObservedCount += 1;
+            }
+            const snippet = decision.personaBehaviorNote!.trim().slice(0, 180);
+            if (snippet && personaBehaviorNotes.length < 5) personaBehaviorNotes.push(snippet);
+          }
+          if (input.condition === 'E3' && isGroundedE3Note(decision.e3ConstraintNote)) {
+            e3BehaviorSignalsCount += 1;
+            const snippet = decision.e3ConstraintNote!.trim().slice(0, 180);
+            if (snippet && e3ConstraintNotes.length < 5) e3ConstraintNotes.push(snippet);
+          }
+        }
+      } else {
+        executionTrace.fallbackActionDecisions += 1;
+        const fbReason =
+          decision.fallbackReason ||
+          'Gemini became unavailable; switched to clearly labelled deterministic fallback.';
+        if (!fallbackReasonFirst) fallbackReasonFirst = fbReason;
+        const nextMode: ExecutionMode = geminiActionCount > 0 ? 'hybrid' : 'fallback';
+        if (executionMode !== nextMode) {
+          executionMode = nextMode;
+          executionModeReason = fbReason;
+          emitEvent(experimentId, 'status', {
+            status: 'running',
+            executionMode: nextMode,
+            message: executionModeReason,
+          });
+        }
+      }
+
+      if (decision.actionType === 'stop') {
+        const shot = await captureScreenshotDataUrl(page);
+        let verified = Boolean(decision.taskAppearsComplete && decision.completionEvidence);
+        let milestoneNote: string | null = null;
+
+        // Enforce strict milestone verification for registration tasks (never accept a mere button click)
+        if (verified && isRegistrationTaskDescription(input.taskDescription)) {
+          const check = verifyRegistrationMilestones({
+            taskDescription: input.taskDescription,
+            history: recordedActions,
+            snapshot,
+            completionEvidence: decision.completionEvidence,
+          });
+          if (!check.verified) {
+            verified = false;
+            milestoneNote = check.summary;
+          }
+        }
+
+        // Enforce strict verification for comparison tasks for BOTH Gemini and fallback:
+        // never claim completed without >= minProductsToInspect real distinct detail pages visited
+        const detailPagesVerified = observedProducts.filter((p) => p.source === 'detail_page').length;
+        let comparisonIncomplete = false;
+        if (verified && productDetailRateLimited) {
+          verified = false;
+          milestoneNote = `Product detail pages were blocked by external HTTP 429 rate limiting (${detailPagesVerified} detail page(s) verified).`;
+        } else if (
+          verified &&
+          taskIntent.wantsComparison &&
+          detailPagesVerified < taskIntent.minProductsToInspect
+        ) {
+          verified = false;
+          comparisonIncomplete = true;
+          milestoneNote = `Comparison incomplete: only ${detailPagesVerified}/${taskIntent.minProductsToInspect} distinct product detail page(s) were actually opened and verified.`;
+        }
+
+        // Enforce strict verification for information retrieval tasks for BOTH Gemini and fallback:
+        // never mark completed on keywords, headings, page load, scrolling, or partial excerpts alone.
+        let infoIncomplete = false;
+        let enrichedInfoEvidence: string | null = null;
+        if (taskIntent.kind === 'information_retrieval') {
+          const infoCheck = verifyInfoRetrievalEvidence({
+            taskDescription: input.taskDescription,
+            snapshot,
+            completionEvidence: decision.completionEvidence,
+            extractedDefinition: decision.extractedDefinition,
+            identifiedKeyComponents: decision.identifiedKeyComponents,
+            extractedSummary: decision.extractedSummary,
+            supportingText: decision.supportingText,
+            reasoningSummary: decision.reasoningSummary,
+            isFallback: decision.executionMode !== 'gemini',
+          });
+          executionTrace.infoExtraction = infoCheck.record;
+          if (!infoCheck.verified) {
+            verified = false;
+            infoIncomplete = true;
+            milestoneNote = infoCheck.verificationNote;
+          } else if (
+            infoCheck.record.extractedDefinition ||
+            infoCheck.record.identifiedKeyComponents.length > 0 ||
+            infoCheck.record.summary
+          ) {
+            const parts: string[] = [];
+            if (infoCheck.record.extractedDefinition) {
+              parts.push(`Definition: ${infoCheck.record.extractedDefinition}`);
+            }
+            if (infoCheck.record.identifiedKeyComponents.length > 0) {
+              parts.push(`Key Components: ${infoCheck.record.identifiedKeyComponents.join(', ')}`);
+            }
+            if (infoCheck.record.summary) {
+              parts.push(`Summary: ${infoCheck.record.summary}`);
+            }
+            if (infoCheck.record.sourceUrl) {
+              parts.push(`Source: ${infoCheck.record.sourceUrl}`);
+            }
+            enrichedInfoEvidence = parts.join(' | ').slice(0, 900);
+          }
+        }
+
+        let finalCompletionEvidence = enrichedInfoEvidence || decision.completionEvidence;
+        let finalStopReasoning = milestoneNote
+          ? `${decision.reasoningSummary} Verification gate: ${milestoneNote}`
+          : decision.reasoningSummary;
+        if (
+          verified &&
+          taskIntent.wantsComparison &&
+          observedProducts.length >= taskIntent.minProductsToInspect
+        ) {
+          const domSpecsSummary = observedProducts
+            .slice(0, 4)
+            .map((p, i) => {
+              const parts = [p.title];
+              if (p.price) parts.push(p.price);
+              if (p.rating) parts.push(p.rating);
+              if (p.reviews) parts.push(p.reviews);
+              if (p.specs?.length) parts.push(`specs: ${p.specs.slice(0, 3).join(', ')}`);
+              if (p.description) parts.push(`details: ${p.description.slice(0, 120)}`);
+              return `(${i + 1}) ${parts.join(' | ')}`;
+            })
+            .join('; ');
+          const evidenceLower = (finalCompletionEvidence || '').toLowerCase();
+          const missingSpecs = observedProducts.some((p) => {
+            const snippet = (p.description || p.specs?.[0] || '').slice(0, 18).toLowerCase();
+            return snippet.length >= 6 && !evidenceLower.includes(snippet);
+          });
+          if (missingSpecs) {
+            finalCompletionEvidence = `${finalCompletionEvidence || ''} Verified DOM specs: ${domSpecsSummary}`.trim().slice(0, 900);
+          }
+          if (missingSpecs && !/\bspecs?:|\bdetails:|ssd|ram|gb|intel|celeron|ryzen|core\s*i\d/i.test(finalStopReasoning)) {
+            finalStopReasoning = `${finalStopReasoning} Compared DOM records: ${domSpecsSummary}`.slice(0, 900);
+          }
+        }
+
+        pushAction({
+          actionNumber: step,
+          actionType: 'stop',
+          targetElement: decision.targetDescription,
+          reasoningSummary: finalStopReasoning,
+          observation: decision.observation,
+          status: verified ? 'success' : 'skipped',
+          decisionSource: decision.executionMode === 'gemini' ? 'gemini' : 'fallback',
+          timestamp: new Date().toISOString(),
+          pageUrl: displayUrl,
+          pageTitle: snapshot.title,
+          screenshotRef: shot,
+          durationMs: Date.now() - stepStart,
+          model: decision.apiMeta?.model ?? executionTrace.geminiModel,
+          apiStatus: decision.apiMeta?.status ?? 'not_called',
+          apiLatencyMs: decision.apiMeta?.latencyMs ?? null,
+          retryCount: decision.apiMeta?.retryCount ?? 0,
+          personaInstructionsSent:
+            decision.executionMode === 'gemini' ? Boolean(decision.personaInjected) : false,
+          personaBehaviorNote:
+            decision.executionMode === 'gemini' && isGroundedPersonaNote(decision.personaBehaviorNote, input.persona)
+              ? decision.personaBehaviorNote!.trim().slice(0, 220)
+              : null,
+          e3ConstraintNote:
+            decision.executionMode === 'gemini' && input.condition === 'E3' && isGroundedE3Note(decision.e3ConstraintNote)
+              ? decision.e3ConstraintNote!.trim().slice(0, 220)
+              : null,
+        });
+        if (verified) {
+          finalStatus = 'completed';
+          completionEvidence = finalCompletionEvidence;
+          stopReason = 'Task completed with verified browser evidence.';
+        } else {
+          // Classify as 'unverified' if real submission/search steps succeeded without verifiable confirmation text,
+          // versus 'incomplete' when the workflow stopped early due to missing controls, mismatch, or errors.
+          const attemptedTerminalStep = recordedActions.some(
+            (a) =>
+              a.status === 'success' &&
+              ((a.actionType === 'click' && /\b(submit|confirm|register|send|search|go)\b/i.test(a.targetElement)) ||
+                (a.actionType === 'press' && a.inputValue === 'Enter')),
+          );
+          const hasExplicitMismatchOrPatience = /mismatch|patience threshold|abandoned|no further|empty \/ inaccessible/i.test(
+            `${decision.shouldStopReason || ''} ${decision.reasoningSummary || ''}`,
+          );
+          finalStatus = productDetailRateLimited
+            ? 'blocked'
+            : comparisonIncomplete || infoIncomplete
+              ? 'incomplete'
+              : milestoneNote || (attemptedTerminalStep && !hasExplicitMismatchOrPatience)
+                ? 'unverified'
+                : 'incomplete';
+          stopReason = milestoneNote || decision.shouldStopReason || 'Agent stopped before confirming task completion.';
+        }
+        break;
+      }
+
+      // State-aware loop detection: combines action, target, input, URL, scroll offset, and DOM fingerprint
+      // so repeated actions that produce real progress (e.g. scrolling further down) are allowed.
+      const stateFingerprint = computeStateFingerprint(snapshot);
+      const signature = `${decision.actionType}|${decision.targetDescription.toLowerCase()}|${decision.inputValue || ''}|${stateFingerprint}`;
+      recentSignatures.push(signature);
+      const exactRepeats = recentSignatures.slice(-6).filter((s) => s === signature).length;
+      const lastNavUrls = recordedActions
+        .filter((a) => a.actionType === 'click' && a.status === 'success' && a.pageUrl)
+        .slice(-4)
+        .map((a) => a.pageUrl as string);
+      const isValidComparisonGoBack =
+        taskIntent.wantsComparison &&
+        (decision.actionType === 'go_back' || recordedActions.some((a) => a.actionType === 'go_back' && a.status === 'success'));
+      const isPingPongCycle =
+        !isValidComparisonGoBack &&
+        lastNavUrls.length >= 4 &&
+        lastNavUrls[0] === lastNavUrls[2] &&
+        lastNavUrls[1] === lastNavUrls[3] &&
+        lastNavUrls[0] !== lastNavUrls[1];
+
+      if (exactRepeats >= 2 || isPingPongCycle) {
+        const shot = await captureScreenshotDataUrl(page);
+        const loopReason = isPingPongCycle
+          ? `Loop detection halted repeated A→B navigation cycle (${lastNavUrls[0]} ⇄ ${lastNavUrls[1]}) without task progress.`
+          : `Loop detection halted repeated "${decision.actionType}" on "${decision.targetDescription}" because the URL, scroll position, and DOM state did not change.`;
+        pushAction({
+          actionNumber: step,
+          actionType: 'stop',
+          targetElement: decision.targetDescription,
+          reasoningSummary: loopReason,
+          observation: `State fingerprint unchanged: ${stateFingerprint.slice(0, 140)}`,
+          status: 'skipped',
+          timestamp: new Date().toISOString(),
+          pageUrl: displayUrl,
+          pageTitle: snapshot.title,
+          screenshotRef: shot,
+          errorDetails: 'Stopped safely to prevent non-progressing browser loop.',
+          durationMs: Date.now() - stepStart,
+        });
+        finalStatus = 'incomplete';
+        stopReason = loopReason;
+        break;
+      }
+
+      // Execute validated Playwright action
+      let actionStatus: ExperimentAction['status'] = 'success';
+      let errorDetails: string | null = null;
+      let actionObservation = decision.observation;
+      let execType: ActionType = decision.actionType;
+      let execTargetDesc = decision.targetDescription;
+
+      // During multi-product comparison tasks, if the agent clicks Home/brand-logo on a product detail page
+      // intending to return to the listings page, use browser history go_back so it stays in the category.
+      if (
+        execType === 'click' &&
+        taskIntent.wantsComparison &&
+        observedProducts.length < taskIntent.minProductsToInspect &&
+        snapshot.productDetail &&
+        decision.targetRefId
+      ) {
+        const clickedEl = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
+        const hasPriorListingPage = recordedActions.some(
+          (a) => (a.actionType === 'navigate' || a.actionType === 'click') && a.status === 'success' && a.pageUrl && a.pageUrl !== displayUrl,
+        );
+        if (clickedEl && hasPriorListingPage && (isBackwardOrExitControl(clickedEl, snapshot.url) || /^home$/i.test(clickedEl.text.trim()))) {
+          execType = 'go_back';
+          execTargetDesc = 'Back to product listings (avoided Home detour)';
+          actionObservation = `Used browser history go_back instead of "${clickedEl.text.trim() || 'Home'}" to return directly to the category listings page.`;
+        }
+      }
+      const beforeScrollY = snapshot.scrollY;
+      const beforeHeight = snapshot.scrollHeight;
+      const beforeBodyLen = snapshot.bodyExcerpt.length;
+      const beforeElementCount = snapshot.interactiveElements.length;
+
+      // Defense-in-depth: never click additional product links on a host already confirmed HTTP 429 rate-limited
+      if (execType === 'click' && decision.targetRefId && confirmedRateLimitedHosts.size > 0) {
+        const clickedEl = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
+        const candidateUrl = clickedEl?.href
+          ? (() => {
+              try {
+                return new URL(clickedEl.href, page.url()).href;
+              } catch {
+                return clickedEl.href;
+              }
+            })()
+          : '';
+        if (candidateUrl && confirmedRateLimitedHosts.has(extractRateLimitOriginKey(candidateUrl))) {
+          const listingInfo = formatListingLevelEvidence(lastHealthyListings, 5);
+          const reasonText =
+            `Halted click on "${execTargetDesc}" because ${extractRateLimitOriginKey(candidateUrl)} is already confirmed rate-limited (HTTP 429).` +
+            (listingInfo.count > 0
+              ? ` Preserved ${listingInfo.count} listing-level search card(s) without claiming detail-page inspection.`
+              : '');
+          const shot = await captureScreenshotDataUrl(page);
+          accessRestriction = {
+            kind: 'external_rate_limit',
+            label: 'External Website Rate Limit (HTTP 429)',
+            reason: reasonText,
+            evidence: listingInfo.summary
+              ? `Confirmed HTTP 429 host. Verified detail pages: ${observedProducts.filter((p) => p.source === 'detail_page').length}. Listing-level evidence: ${listingInfo.summary}`
+              : `Confirmed HTTP 429 host. Verified detail pages: ${observedProducts.filter((p) => p.source === 'detail_page').length}.`,
+            httpStatus: 429,
+          };
+          executionTrace.browserLayerStops += 1;
+          executionTrace.accessRestrictionKind = 'external_rate_limit';
+          executionTrace.productDetailRateLimited = true;
+          executionTrace.listingLevelProductsCount = listingInfo.count;
+          executionTrace.listingLevelEvidence = listingInfo.summary || null;
+          pushAction({
+            actionNumber: step,
+            actionType: 'stop',
+            targetElement: execTargetDesc,
+            reasoningSummary: reasonText,
+            observation: accessRestriction.evidence,
+            status: 'blocked',
+            decisionSource: 'browser_layer',
+            timestamp: new Date().toISOString(),
+            pageUrl: displayUrl,
+            pageTitle: snapshot.title,
+            screenshotRef: shot,
+            errorDetails: reasonText,
+            durationMs: Date.now() - stepStart,
+          });
+          finalStatus = 'blocked';
+          completionEvidence = null;
+          stopReason = reasonText;
+          break;
+        }
+      }
+
+      try {
+        if (execType === 'click' && decision.targetRefId) {
+          const urlBeforeClick = page.url();
+          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
+          await locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
+
+          const popupPromise = context.waitForEvent('page', { timeout: 3500 }).catch(() => null);
+          const pagesBefore = new Set(context.pages());
+          let popupPage: Page | null = null;
+          const sameTabChangePromise = page
+            .waitForFunction(
+              (prevUrl: string) =>
+                window.location.href !== prevUrl ||
+                Boolean(document.querySelector('[role="dialog"], dialog[open], [aria-modal="true"], .modal.show, .modal.open')) ||
+                Array.from(document.querySelectorAll('.form-error-feedback, [role="alert"], .invalid-feedback')).some((el) => {
+                  const s = window.getComputedStyle(el);
+                  return s.display !== 'none' && s.visibility !== 'hidden' && (el.textContent || '').trim().length > 0;
+                }),
+              urlBeforeClick,
+              { timeout: 3500 },
+            )
+            .then(() => 'same_tab' as const)
+            .catch(() => 'timeout' as const);
+
+          await locator.click({ timeout: 8000 });
+
+          // Race new-tab (target="_blank" / window.open) against same-tab navigation/modal so neither adds unnecessary wait
+          const winner = await Promise.race([
+            popupPromise.then((p) => (p ? { kind: 'popup' as const, page: p } : new Promise<never>(() => {}))),
+            sameTabChangePromise.then((kind) => ({ kind })),
+          ]);
+          if (winner.kind === 'popup') {
+            popupPage = winner.page;
+          } else {
+            popupPage = context.pages().find((p) => !pagesBefore.has(p) && !p.isClosed()) || null;
+          }
+
+          if (popupPage) {
+            let popupStatus: number | null = null;
+            let popupRetryAfter: number | null = null;
+            const onPopupResp = (resp: import('playwright-core').Response) => {
+              try {
+                if (resp.request().isNavigationRequest() && resp.frame() === popupPage!.mainFrame()) {
+                  popupStatus = resp.status();
+                  const ra = resp.headers()['retry-after'];
+                  if (ra && /^\d+$/.test(ra.trim())) popupRetryAfter = Number(ra.trim());
+                }
+              } catch {
+                // ignore detached frame events
+              }
+            };
+            popupPage.on('response', onPopupResp);
+            await popupPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+            await popupPage.waitForTimeout(500);
+            popupPage.off('response', onPopupResp);
+            const popupRawUrl = popupPage.url();
+            // Close any additional stray popup tabs opened by the same click
+            for (const extra of context.pages()) {
+              if (!pagesBefore.has(extra) && extra !== popupPage && !extra.isClosed()) {
+                await extra.close().catch(() => {});
+              }
+            }
+            if (popupRawUrl && popupRawUrl !== 'about:blank') {
+              const targetCheck = input.isDemoTarget
+                ? { valid: true, normalizedUrl: popupRawUrl, error: undefined }
+                : await validatePublicUrl(popupRawUrl, { skipDns: false });
+              if (!targetCheck.valid || !targetCheck.normalizedUrl) {
+                await popupPage.close().catch(() => {});
+                actionStatus = 'blocked';
+                errorDetails = targetCheck.error || 'New-tab destination blocked by SSRF policy.';
+                actionObservation = `New tab blocked (${popupRawUrl.slice(0, 80)}). ${actionObservation}`.trim();
+              } else {
+                // Promote the already-loaded popup tab instead of closing & re-fetching the same URL twice
+                // (prevents triggering HTTP 429 burst rate limits on sites like Flipkart).
+                tabStack.push(page);
+                page = popupPage;
+                attachActivePageListeners(page);
+                lastHttpStatus = popupStatus;
+                lastRetryAfterSec = popupRetryAfter;
+                const displayPopupUrl = input.isDemoTarget
+                  ? page.url().replace(demoOrigin, demoDisplayOrigin)
+                  : page.url();
+                actionObservation = `Switched to new-tab product page at ${displayPopupUrl}. ${actionObservation}`.trim();
+              }
+            } else {
+              await popupPage.close().catch(() => {});
+            }
+          } else {
+            await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+            await page.waitForTimeout(600);
+          }
+
+          if (recentDialogs.length > 0) {
+            actionObservation = `${recentDialogs.splice(0).join(' | ')} ${actionObservation}`.trim();
+          }
+          const clickedElMeta = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
+          if (clickedElMeta && (clickedElMeta.type === 'checkbox' || clickedElMeta.type === 'radio')) {
+            const isNowChecked = await locator.isChecked({ timeout: 3000 }).catch(() => null);
+            if (isNowChecked !== null) {
+              actionObservation = `Verified checked=${isNowChecked}. ${actionObservation}`.trim();
+            }
+          } else if (!popupPage && actionStatus === 'success') {
+            const urlAfterClick = page.url();
+            const displayAfterClick = input.isDemoTarget
+              ? urlAfterClick.replace(demoOrigin, demoDisplayOrigin)
+              : urlAfterClick;
+            if (urlAfterClick !== urlBeforeClick) {
+              actionObservation = `Navigated to ${displayAfterClick}. ${actionObservation}`.trim();
+            } else {
+              const hasModalOrAlert = await page
+                .evaluate(() =>
+                  Boolean(
+                    document.querySelector('[role="dialog"], dialog[open], [aria-modal="true"], .modal.show, .modal.open') ||
+                      Array.from(document.querySelectorAll('.form-error-feedback, [role="alert"], .invalid-feedback')).some((el) => {
+                        const s = window.getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden' && (el.textContent || '').trim().length > 0;
+                      }),
+                  ),
+                )
+                .catch(() => false);
+              if (!hasModalOrAlert) {
+                actionObservation = `URL unchanged after click (${displayAfterClick}) — do not repeat this click. ${actionObservation}`.trim();
+              }
+            }
+          }
+        } else if (execType === 'search' && decision.targetRefId) {
+          executionTrace.searchExecutions += 1;
+          const query = String(decision.inputValue ?? '').trim();
+          const urlBefore = page.url();
+          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
+          await locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
+          await locator.fill(query, { timeout: 8000 });
+          await page.waitForTimeout(200);
+          const submitBtn = snapshot.interactiveElements.find(
+            (e) =>
+              e.isSearchControl &&
+              e.refId !== decision.targetRefId &&
+              (e.tag === 'button' || e.type === 'submit' || e.type === 'image' || e.role === 'button'),
+          );
+          if (submitBtn) {
+            await page.locator(`[data-sul-id="${submitBtn.refId}"]`).first().click({ timeout: 6000 }).catch(async () => {
+              await locator.press('Enter', { timeout: 6000 });
+            });
+          } else {
+            await locator.press('Enter', { timeout: 6000 });
+          }
+          await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+          await page.waitForTimeout(800);
+          const urlAfter = page.url();
+          actionObservation = `${actionObservation} Searched "${query}" (${urlBefore !== urlAfter ? `navigated to ${urlAfter}` : 'submitted on current page'}).`.trim();
+        } else if (execType === 'type' && decision.targetRefId) {
+          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
+          await locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
+          await locator.fill(String(decision.inputValue ?? ''), { timeout: 8000 });
+          await page.waitForTimeout(350);
+          const verifiedVal = await locator.inputValue({ timeout: 3000 }).catch(() => null);
+          if (verifiedVal !== null) {
+            actionObservation = `${actionObservation} Verified field value="${verifiedVal.slice(0, 60)}".`.trim();
+          }
+        } else if (execType === 'select' && decision.targetRefId) {
+          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
+          const val = String(decision.inputValue ?? '');
+          try {
+            await locator.selectOption({ label: val }, { timeout: 6000 });
+          } catch {
+            await locator.selectOption({ value: val }, { timeout: 6000 });
+          }
+          await page.waitForTimeout(350);
+        } else if (execType === 'scroll') {
+          const delta = decision.inputValue === 'up' ? -600 : 650;
+          await page.evaluate((y) => window.scrollBy(0, y), delta);
+          await page.waitForTimeout(600);
+          const afterScrollSnap = await capturePageSnapshot(page);
+          const movedPx = afterScrollSnap.scrollY - beforeScrollY;
+          const newHeight = afterScrollSnap.scrollHeight > beforeHeight;
+          const newText = afterScrollSnap.bodyExcerpt.length > beforeBodyLen + 20;
+          const newControls = afterScrollSnap.interactiveElements.length > beforeElementCount;
+          if (movedPx === 0 && !newHeight && !newText && !newControls) {
+            actionObservation = `No new content revealed (scroll position unchanged at ${afterScrollSnap.scrollY}/${afterScrollSnap.scrollHeight}px, ${afterScrollSnap.interactiveElements.length} controls).`;
+          } else {
+            actionObservation = `Scrolled ${beforeScrollY}→${afterScrollSnap.scrollY}px (height ${afterScrollSnap.scrollHeight}px, ${afterScrollSnap.interactiveElements.length} visible controls).`;
+          }
+        } else if (execType === 'press') {
+          const allowedKeys = new Set(['Enter', 'Escape', 'Tab', 'ArrowDown', 'ArrowUp', 'PageDown', 'PageUp']);
+          const key = allowedKeys.has(decision.inputValue || '') ? (decision.inputValue as string) : 'Enter';
+          if (decision.targetRefId) {
+            const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
+            await locator.press(key, { timeout: 6000 }).catch(async () => {
+              await page.keyboard.press(key);
+            });
+          } else {
+            await page.keyboard.press(key);
+          }
+          if (key === 'Enter') {
+            await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+          }
+          await page.waitForTimeout(900);
+        } else if (execType === 'go_back') {
+          if (tabStack.length > 0) {
+            const closingTab = page;
+            const prevTab = tabStack.pop()!;
+            page = prevTab;
+            lastHttpStatus = 200;
+            closingTab.removeAllListeners();
+            await closingTab.close().catch(() => {});
+            await page.bringToFront().catch(() => {});
+            await page.waitForTimeout(300);
+            const restoredUrl = input.isDemoTarget ? page.url().replace(demoOrigin, demoDisplayOrigin) : page.url();
+            actionObservation = `Closed product tab and returned to previous listings tab (${restoredUrl}).`;
+          } else {
+            const beforeBackUrl = page.url();
+            await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => null);
+            await page.waitForTimeout(500);
+            if (page.url() === beforeBackUrl) {
+              actionObservation = `Browser history go_back kept URL unchanged at ${input.isDemoTarget ? beforeBackUrl.replace(demoOrigin, demoDisplayOrigin) : beforeBackUrl}.`;
+            } else {
+              actionObservation = `Navigated back to ${input.isDemoTarget ? page.url().replace(demoOrigin, demoDisplayOrigin) : page.url()}.`;
+            }
+          }
+        } else if (execType === 'wait') {
+          await page.waitForTimeout(1000);
+        } else if (execType === 'inspect') {
+          await page.waitForTimeout(250);
+        } else if (execType === 'navigate' && decision.inputValue) {
+          const check = await validatePublicUrl(decision.inputValue, { skipDns: false });
+          if (!check.valid || check.isDemoTarget) {
+            actionStatus = 'blocked';
+            errorDetails = check.error || 'Navigation target blocked by SSRF policy.';
+          } else {
+            await page.goto(check.normalizedUrl!, { waitUntil: 'domcontentloaded', timeout: 16000 });
+            await page.waitForTimeout(600);
+          }
+        } else {
+          actionStatus = 'failed';
+          errorDetails = `Missing valid target element reference for action "${execType}".`;
+        }
+      } catch (err) {
+        retries += 1;
+        actionStatus = 'failed';
+        errorDetails = (err instanceof Error ? err.message : String(err)).slice(0, 260);
+      }
+
+      const afterShot = await captureScreenshotDataUrl(page);
+      const afterUrl = input.isDemoTarget
+        ? page.url().replace(demoOrigin, demoDisplayOrigin)
+        : page.url();
+      const afterTitle = await page.title().catch(() => snapshot.title);
+
+      pushAction({
+        actionNumber: step,
+        actionType: execType,
+        targetElement: execTargetDesc,
+        selector: decision.targetRefId || undefined,
+        inputValue: decision.inputValue || undefined,
+        reasoningSummary: decision.usabilityNote
+          ? `${decision.reasoningSummary} Note: ${decision.usabilityNote}`
+          : decision.reasoningSummary,
+        observation: actionObservation,
+        status: actionStatus,
+        decisionSource: decision.executionMode === 'gemini' ? 'gemini' : 'fallback',
+        timestamp: new Date().toISOString(),
+        pageUrl: afterUrl,
+        pageTitle: afterTitle,
+        screenshotRef: afterShot,
+        errorDetails,
+        durationMs: Date.now() - stepStart,
+        model: decision.apiMeta?.model ?? executionTrace.geminiModel,
+        apiStatus: decision.apiMeta?.status ?? 'not_called',
+        apiLatencyMs: decision.apiMeta?.latencyMs ?? null,
+        retryCount: decision.apiMeta?.retryCount ?? 0,
+        personaInstructionsSent:
+          decision.executionMode === 'gemini' ? Boolean(decision.personaInjected) : false,
+        personaBehaviorNote:
+          decision.executionMode === 'gemini' && isGroundedPersonaNote(decision.personaBehaviorNote, input.persona)
+            ? decision.personaBehaviorNote!.trim().slice(0, 220)
+            : null,
+        e3ConstraintNote:
+          decision.executionMode === 'gemini' && input.condition === 'E3' && isGroundedE3Note(decision.e3ConstraintNote)
+            ? decision.e3ConstraintNote!.trim().slice(0, 220)
+            : null,
+      });
+
+      if (step === input.maxSteps + 1) {
+        finalStatus = 'incomplete';
+        stopReason = `Reached configured maximum step limit (${input.maxSteps} agent actions) without confirmed completion.`;
+      }
+    }
+  } catch (err) {
+    finalStatus = 'failed';
+    if (!stopReason) {
+      stopReason = (err instanceof Error ? err.message : 'Unexpected browser execution failure').slice(0, 280);
+    }
+  } finally {
+    if (context) {
+      for (const p of context.pages()) {
+        try {
+          p.removeAllListeners();
+        } catch {
+          // ignore
+        }
+      }
+      await context.close().catch(() => {});
+    }
+    if (browser) await browser.close().catch(() => {});
+  }
+
+  // Evidence-based Nielsen Heuristic Evaluation
+  const totalActions = recordedActions.length;
+  const successfulActions = recordedActions.filter((a) => a.status === 'success').length;
+  const failedActions = recordedActions.filter((a) => a.status === 'failed').length;
+  const actionSuccessRate = totalActions > 0 ? Number(((successfulActions / totalActions) * 100).toFixed(1)) : 0;
+  const executionTimeMs = Date.now() - startTime;
+
+  const fallbackActionCount = executionTrace.fallbackActionDecisions;
+  if (geminiActionCount > 0 && fallbackActionCount > 0) {
+    executionMode = 'hybrid';
+  } else if (geminiActionCount > 0 && fallbackActionCount === 0) {
+    executionMode = 'gemini';
+  } else {
+    executionMode = 'fallback';
+  }
+
+  const skipGeminiEvalForUnobservableBlock =
+    Boolean(accessRestriction) && geminiActionCount === 0 && failedActions === 0;
+
+  // Populate pre-evaluation persona & E3 verification flags strictly from actual Gemini calls
+  executionTrace.personaInstructionsSentCount = personaInstructionsSentCount;
+  executionTrace.personaReasoningObserved = personaBehaviorSignalsCount > 0;
+  executionTrace.personaActionsObserved = personaActionsObservedCount > 0;
+  executionTrace.personaActionsObservedCount = personaActionsObservedCount;
+  executionTrace.personaBehaviorNotes = personaBehaviorNotes;
+  executionTrace.e3ConstraintNotes = e3ConstraintNotes;
+  if (input.condition === 'E1') {
+    executionTrace.personaInjectedToGemini = false;
+    executionTrace.personaInstructionsSent = null;
+    executionTrace.personaBehaviorVerified = 'not_applicable';
+    executionTrace.e3ConstraintsSent = null;
+    executionTrace.e3ConstraintsVerified = 'not_applicable';
+  } else if (executionMode === 'gemini' && geminiActionCount > 0) {
+    const allSent = personaInstructionsSentCount === geminiActionCount;
+    executionTrace.personaInstructionsSent = allSent;
+    executionTrace.personaInjectedToGemini = allSent;
+    executionTrace.personaBehaviorVerified = allSent && personaBehaviorSignalsCount > 0 ? 'verified' : 'unverified';
+    if (input.condition === 'E3') {
+      const allE3Sent = e3ConstraintsSentCount === geminiActionCount;
+      executionTrace.e3ConstraintsSent = allE3Sent;
+      executionTrace.e3ConstraintsVerified =
+        allE3Sent && e3BehaviorSignalsCount > 0 ? 'verified' : 'unverified';
+    } else {
+      executionTrace.e3ConstraintsSent = null;
+      executionTrace.e3ConstraintsVerified = 'not_applicable';
+    }
+  } else if (executionMode === 'hybrid') {
+    executionTrace.personaInstructionsSent = personaInstructionsSentCount > 0;
+    executionTrace.personaInjectedToGemini = personaInstructionsSentCount > 0;
+    executionTrace.personaBehaviorVerified = 'unverified';
+    executionTrace.e3ConstraintsSent = input.condition === 'E3' ? e3ConstraintsSentCount > 0 : null;
+    executionTrace.e3ConstraintsVerified = input.condition === 'E3' ? 'unverified' : 'not_applicable';
+  } else {
+    executionTrace.personaInstructionsSent = false;
+    executionTrace.personaInjectedToGemini = false;
+    executionTrace.personaBehaviorVerified = 'unverified';
+    executionTrace.e3ConstraintsSent = input.condition === 'E3' ? false : null;
+    executionTrace.e3ConstraintsVerified = input.condition === 'E3' ? 'not_applied' : 'not_applicable';
+  }
+
+  const evalResult = await evaluateExperimentHeuristics({
+    experiment: {
+      websiteUrl: input.websiteUrl,
+      taskDescription: input.taskDescription,
+      condition: input.condition,
+      personaSnapshot: input.persona,
+      status: finalStatus,
+      completionEvidence,
+      stopReason,
+      actions: recordedActions,
+      executionMode,
+      executionTrace,
+    },
+    forceFallback:
+      executionMode === 'fallback' ||
+      executionMode === 'hybrid' ||
+      geminiRateLimited ||
+      skipGeminiEvalForUnobservableBlock,
+    deadlineAtMs: sessionDeadlineAtMs,
+  });
+
+  if (evalResult.apiMeta?.attempted) {
+    executionTrace.geminiCallsAttempted += 1;
+    executionTrace.lastApiStatus = evalResult.apiMeta.status;
+    executionTrace.lastApiError = evalResult.apiMeta.error;
+    if (evalResult.apiMeta.retryWindow) {
+      executionTrace.retryWindow = evalResult.apiMeta.retryWindow;
+    }
+    if (evalResult.apiMeta.succeeded) {
+      executionTrace.geminiCallsSucceeded += 1;
+      if (evalResult.apiMeta.latencyMs != null) geminiLatencies.push(evalResult.apiMeta.latencyMs);
+    }
+  }
+  executionTrace.geminiEvaluationUsed = evalResult.executionMode === 'gemini';
+  executionTrace.evaluationSource = skipGeminiEvalForUnobservableBlock
+    ? 'not_scored'
+    : evalResult.executionMode === 'gemini'
+      ? 'gemini'
+      : 'fallback';
+  executionTrace.avgGeminiLatencyMs = geminiLatencies.length
+    ? Math.round(geminiLatencies.reduce((a, b) => a + b, 0) / geminiLatencies.length)
+    : null;
+  const finalDetailPagesCount = observedProducts.filter((p) => p.source === 'detail_page').length;
+  const finalListingInfo = formatListingLevelEvidence(lastHealthyListings, 5);
+  executionTrace.observedProductsCount = finalDetailPagesCount;
+  executionTrace.detailPagesInspectedCount = finalDetailPagesCount;
+  executionTrace.listingLevelProductsCount = finalListingInfo.count;
+  executionTrace.listingLevelEvidence = finalListingInfo.summary || null;
+  executionTrace.productDetailRateLimited = productDetailRateLimited;
+  executionTrace.rateLimitRetryCount = rateLimitRetryCount;
+
+  if (skipGeminiEvalForUnobservableBlock) {
+    executionModeReason = `Stopped by browser inspection layer (${accessRestriction!.label}) before Gemini action planning (0 Gemini browser actions). Skipped AI heuristic call because the target page could not be observed.`;
+  } else if (executionMode === 'hybrid') {
+    executionModeReason =
+      fallbackReasonFirst ||
+      `Hybrid execution: ${geminiActionCount} action(s) executed by Gemini AI and ${fallbackActionCount} action(s) executed by Deterministic Fallback.`;
+  } else if (evalResult.executionMode === 'fallback' && executionMode === 'gemini') {
+    executionModeReason =
+      evalResult.fallbackReason ||
+      'Gemini executed all agent actions, but heuristic evaluation used rule-based fallback.';
+  } else if (executionMode === 'fallback' && !executionModeReason) {
+    executionModeReason =
+      fallbackReasonFirst ||
+      evalResult.fallbackReason ||
+      'Deterministic fallback executed because Gemini AI was unavailable.';
+  }
+
+  executionTrace.fallbackReason =
+    executionMode === 'gemini' && evalResult.executionMode === 'gemini'
+      ? null
+      : fallbackReasonFirst || evalResult.fallbackReason || executionModeReason || null;
+  executionTrace.fallbackCategory = classifyFallbackCategory({
+    executionMode,
+    lastApiStatus: executionTrace.lastApiStatus,
+    reasonText: `${executionTrace.fallbackReason || ''} ${executionTrace.lastApiError || ''}`.trim() || null,
+    hasAccessRestriction: Boolean(accessRestriction),
+    geminiActions: geminiActionCount,
+    fallbackActions: fallbackActionCount,
+  });
+
+  // Compute one canonical research eligibility decision from the finished run evidence
+  const genuineIssueCount = evalResult.issues.filter((i) => i.classification !== 'task_website_mismatch').length;
+  const canonical = deriveCanonicalExecutionMetadata({
+    condition: input.condition,
+    status: finalStatus,
+    executionMode,
+    executionModeReason,
+    aiModel: executionTrace.geminiModel,
+    isLegacyExcluded: false,
+    taskMismatch: evalResult.taskMismatch,
+    accessRestriction,
+    executionTrace,
+    actions: recordedActions,
+    metrics: {
+      taskCompleted: finalStatus === 'completed',
+      taskCompletionRate: finalStatus === 'completed' ? 100 : 0,
+      actionSuccessRate,
+      totalActions,
+      successfulActions,
+      failedActions,
+      retries,
+      executionTimeMs,
+      usabilityIssueCount: genuineIssueCount,
+      averageSeverity: 0,
+      usabilityScore: 0,
+    },
+  });
+
+  executionMode = canonical.executionMode;
+  executionTrace.researchEligibility = canonical.researchEligibility;
+  executionTrace.researchEligibilityReason = canonical.researchEligibilityReason;
+  executionTrace.personaExcludedFromComparison = !canonical.personaComparisonIncluded;
+  executionTrace.personaExclusionReason = canonical.personaComparisonIncluded
+    ? null
+    : canonical.researchEligibilityReason;
+
+  finalizeExperiment({
+    experimentId,
+    status: finalStatus,
+    executionMode,
+    executionModeReason,
+    completionEvidence,
+    stopReason,
+    summary: evalResult.summary,
+    taskMismatch: evalResult.taskMismatch,
+    accessRestriction,
+    executionTrace,
+    completedAt: new Date().toISOString(),
+    executionTimeMs,
+    taskCompleted: finalStatus === 'completed',
+    totalActions,
+    successfulActions,
+    failedActions,
+    retries,
+    actionSuccessRate,
+    issues: evalResult.issues,
+    heuristicScores: evalResult.scores,
+    finalScreenshotRef,
+  });
+
+  emitEvent(experimentId, 'complete', {
+    status: finalStatus,
+    executionMode,
+    summary: evalResult.summary,
+    taskMismatchDetected: Boolean(evalResult.taskMismatch?.detected),
+    issueCount: evalResult.issues.filter((i) => i.classification !== 'task_website_mismatch').length,
+    actionSuccessRate,
+    executionTimeMs,
+  });
+}
