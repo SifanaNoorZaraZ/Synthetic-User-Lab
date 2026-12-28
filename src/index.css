@@ -65,6 +65,76 @@
   background: #b0987c;
 }
 
+/* Welcome screen subtle title glow & SVG fallback motion */
+@keyframes welcomeTitleGlow {
+  0%,
+  100% {
+    opacity: 0.84;
+    text-shadow:
+      0 1px 0 rgba(255, 253, 249, 0.7),
+      0 0 12px rgba(176, 135, 73, 0.08);
+  }
+  50% {
+    opacity: 1;
+    text-shadow:
+      0 1px 0 rgba(255, 253, 249, 0.9),
+      0 0 24px rgba(194, 152, 88, 0.34),
+      0 0 42px rgba(110, 48, 41, 0.12);
+  }
+}
+
+@keyframes welcomeSvgWave {
+  0%,
+  100% {
+    transform: rotate(-8deg);
+  }
+  50% {
+    transform: rotate(12deg);
+  }
+}
+
+@keyframes welcomeSvgBlink {
+  0%,
+  92%,
+  100% {
+    transform: scaleY(1);
+  }
+  95% {
+    transform: scaleY(0.14);
+  }
+}
+
+@keyframes introTitleReveal {
+  0% {
+    opacity: 0;
+    letter-spacing: 0.16em;
+    transform: translateY(14px);
+  }
+  100% {
+    opacity: 1;
+    letter-spacing: 0.06em;
+    transform: translateY(0);
+  }
+}
+
+.intro-title-reveal {
+  animation: introTitleReveal 1.25s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.welcome-title-glow {
+  animation: welcomeTitleGlow 3.6s ease-in-out infinite;
+}
+
+.welcome-svg-wave {
+  animation: welcomeSvgWave 1.65s ease-in-out infinite;
+}
+
+.welcome-svg-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: welcomeSvgBlink 4.4s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -72,5 +142,16 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  .intro-title-reveal {
+    opacity: 1 !important;
+    letter-spacing: 0.06em !important;
+    transform: none !important;
+  }
+
+  .welcome-title-glow {
+    opacity: 1 !important;
+    text-shadow: none !important;
   }
 }

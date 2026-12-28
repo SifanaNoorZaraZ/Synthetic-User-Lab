@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import {
   Activity,
   BarChart3,
@@ -22,6 +22,7 @@ import type {
   Persona,
 } from '../shared/types.ts';
 import { api, ensureBrowserToken, getApiBase, type HealthResponse } from './lib/api.ts';
+import { IntroExperience } from './components/intro/IntroExperience.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { NewExperimentPage } from './pages/NewExperimentPage.tsx';
 import { PersonaLabPage } from './pages/PersonaLabPage.tsx';
@@ -59,6 +60,7 @@ const NAV_ITEMS: Array<{ key: NavKey; label: string; icon: React.ComponentType<{
 ];
 
 export default function App() {
+  const [showWelcome, setShowWelcome] = useState(true);
   const [page, setPage] = useState<NavKey>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
@@ -343,9 +345,28 @@ export default function App() {
     null;
 
   return (
-    <div className="min-h-screen bg-[#faf6f0] text-[#261a13] flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex flex-col w-[248px] shrink-0 bg-[#f4ece2] border-r border-[#e2d5c4] sticky top-0 h-screen px-4 py-6">
+    <MotionConfig reducedMotion="user">
+      <AnimatePresence mode="wait">
+        {showWelcome ? (
+          <motion.div
+            key="intro-experience"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
+          >
+            <IntroExperience onEnter={() => setShowWelcome(false)} />
+          </motion.div>
+        ) : (
+          <motion.div
+            key="app-shell"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
+            className="min-h-screen bg-[#faf6f0] text-[#261a13] flex"
+          >
+          {/* Desktop Sidebar */}
+          <aside className="hidden lg:flex flex-col w-[248px] shrink-0 bg-[#f4ece2] border-r border-[#e2d5c4] sticky top-0 h-screen px-4 py-6">
         <button
           type="button"
           onClick={() => navigate('dashboard')}
@@ -551,6 +572,9 @@ export default function App() {
           </AnimatePresence>
         </main>
       </div>
-    </div>
+        </motion.div>
+      )}
+      </AnimatePresence>
+    </MotionConfig>
   );
 }
