@@ -182,67 +182,132 @@ export default function App() {
           } catch {
             // keep polling quietly during transient drop
           }
-        }, 1800);
+        }, 1500);
       };
 
-      try {
-        const sseUrl = `${getApiBase()}/experiments/${encodeURIComponent(experimentId)}/stream?browserToken=${encodeURIComponent(session.token)}`;
-        const es = new EventSource(sseUrl, { withCredentials: true });
-        eventSourceRef.current = es;
-        setStreamStatus('live');
+      const mergeLiveProgressFromEvent = (ev: Event) => {
+        if (streamGenRef.current !== myGen) return;
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as {
+            payload?: { liveProgress?: ExperimentRecord['executionTrace'] extends infer T ? (T extends { liveProgress?: infer P } ? P : never) : never; executionMode?: ExperimentRecord['executionMode'] };
+          };
+          const incomingProgress = parsed?.payload?.liveProgress;
+          if (!incomingProgress) return;
+          setActiveExperiment((prev) => {
+            if (!prev || prev.id !== experimentId) return prev;
+            const prevTrace = prev.executionTrace || {
+              geminiConfigured: false,
+              geminiModel: prev.aiModel,
+              geminiCallsAttempted: 0,
+              geminiCallsSucceeded: 0,
+              geminiActionDecisions: 0,
+              geminiEvaluationUsed: false,
+              fallbackActionDecisions: 0,
+              browserLayerStops: 0,
+              captchaDetectedBy: null,
+              accessRestrictionKind: null,
+              personaInjectedToGemini: false,
+              personaCode: prev.personaSnapshot.code,
+              conditionApplied: prev.condition,
+              lastApiStatus: 'not_called' as const,
+              lastApiError: null,
+              avgGeminiLatencyMs: null,
+              validationRejections: 0,
+              searchExecutions: 0,
+            };
+            return {
+              ...prev,
+              executionMode: parsed.payload?.executionMode ?? prev.executionMode,
+              metrics: {
+                ...prev.metrics,
+                executionTimeMs: Math.max(prev.metrics.executionTimeMs, incomingProgress.totalElapsedMs || 0),
+              },
+              executionTrace: {
+                ...prevTrace,
+                liveProgress: incomingProgress,
+              },
+            };
+          });
+        } catch {
+          // ignore malformed frame
+        }
+      };
 
-        es.addEventListener('snapshot', (ev) => {
-          if (streamGenRef.current !== myGen) return;
-          try {
-            const data = JSON.parse((ev as MessageEvent).data) as { experiment?: ExperimentRecord };
-            if (data.experiment) {
-              setActiveExperiment(data.experiment);
-              if (data.experiment.status !== 'running' && data.experiment.status !== 'queued') {
-                finishRun();
-              }
-            }
-          } catch {
-            // ignore malformed frame
-          }
-        });
+      let sseRetries = 0;
+      const connectSse = () => {
+        if (finalized || streamGenRef.current !== myGen) return;
+        try {
+          const sseUrl = `${getApiBase()}/experiments/${encodeURIComponent(experimentId)}/stream?browserToken=${encodeURIComponent(session.token)}`;
+          const es = new EventSource(sseUrl, { withCredentials: true });
+          eventSourceRef.current = es;
+          setStreamStatus('live');
 
-        const scheduleExperimentSync = () => {
-          if (streamGenRef.current !== myGen || finalized || refreshTimerRef.current !== null) return;
-          refreshTimerRef.current = window.setTimeout(() => {
-            refreshTimerRef.current = null;
-            if (streamGenRef.current !== myGen || finalized) return;
-            const seq = ++fetchSeqRef.current;
-            void api
-              .getExperiment(experimentId)
-              .then((exp) => {
-                if (streamGenRef.current === myGen && seq === fetchSeqRef.current) {
-                  setActiveExperiment(exp);
+          es.addEventListener('snapshot', (ev) => {
+            if (streamGenRef.current !== myGen) return;
+            try {
+              const data = JSON.parse((ev as MessageEvent).data) as { experiment?: ExperimentRecord };
+              if (data.experiment) {
+                setActiveExperiment(data.experiment);
+                if (data.experiment.status !== 'running' && data.experiment.status !== 'queued') {
+                  finishRun();
                 }
-              })
-              .catch(() => {});
-          }, 180);
-        };
+              }
+            } catch {
+              // ignore malformed frame
+            }
+          });
 
-        es.addEventListener('action', () => scheduleExperimentSync());
-        es.addEventListener('status', () => scheduleExperimentSync());
+          const scheduleExperimentSync = () => {
+            if (streamGenRef.current !== myGen || finalized || refreshTimerRef.current !== null) return;
+            refreshTimerRef.current = window.setTimeout(() => {
+              refreshTimerRef.current = null;
+              if (streamGenRef.current !== myGen || finalized) return;
+              const seq = ++fetchSeqRef.current;
+              void api
+                .getExperiment(experimentId)
+                .then((exp) => {
+                  if (streamGenRef.current === myGen && seq === fetchSeqRef.current) {
+                    setActiveExperiment(exp);
+                  }
+                })
+                .catch(() => {});
+            }, 180);
+          };
 
-        es.addEventListener('complete', () => finishRun());
-        es.addEventListener('error', (ev) => {
-          // Only finish on explicit server-sent error event; EventSource connection drops fire without data
-          if ((ev as MessageEvent).data) {
-            finishRun();
-          }
-        });
+          es.addEventListener('action', (ev) => {
+            mergeLiveProgressFromEvent(ev);
+            scheduleExperimentSync();
+          });
+          es.addEventListener('status', (ev) => {
+            mergeLiveProgressFromEvent(ev);
+            scheduleExperimentSync();
+          });
 
-        es.onerror = () => {
-          if (finalized || streamGenRef.current !== myGen) return;
-          es.close();
-          eventSourceRef.current = null;
+          es.addEventListener('complete', () => finishRun());
+          es.addEventListener('error', (ev) => {
+            // Only finish on explicit server-sent error event; EventSource connection drops fire without data
+            if ((ev as MessageEvent).data) {
+              finishRun();
+            }
+          });
+
+          es.onerror = () => {
+            if (finalized || streamGenRef.current !== myGen) return;
+            es.close();
+            eventSourceRef.current = null;
+            if (sseRetries < 1) {
+              sseRetries += 1;
+              window.setTimeout(connectSse, 1000);
+            } else {
+              startPollingFallback();
+            }
+          };
+        } catch {
           startPollingFallback();
-        };
-      } catch {
-        startPollingFallback();
-      }
+        }
+      };
+
+      connectSse();
     },
     [cleanupStream, refreshCoreData],
   );

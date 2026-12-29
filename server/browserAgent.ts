@@ -6,11 +6,14 @@ import {
   type AccessRestrictionInfo,
   type ActionType,
   type ExecutionMode,
+  type ExecutionPhase,
   type ExecutionTrace,
   type ExperimentAction,
   type ExperimentCondition,
   type ExperimentStatus,
   type GeminiApiStatus,
+  type LiveExecutionProgress,
+  type PageReadinessStrategy,
   type Persona,
 } from '../shared/types.ts';
 import {
@@ -46,7 +49,239 @@ import {
   type ProductDetailInfo,
   type ProductListingInfo,
 } from './gemini.ts';
-import { isDemoCampusConnectUrl, isDemoShopSmartUrl, validatePublicUrl } from './security.ts';
+import {
+  getDnsValidationStats,
+  isDemoCampusConnectUrl,
+  isDemoShopSmartUrl,
+  validatePublicUrl,
+} from './security.ts';
+
+const NON_ESSENTIAL_TELEMETRY_HOST_RE =
+  /(?:^|\.)(?:doubleclick\.net|googlesyndication\.com|google-analytics\.com|googletagmanager\.com|scorecardresearch\.com|hotjar\.com|clarity\.ms|bat\.bing\.com|connect\.facebook\.net|adservice\.google\.[a-z.]+|quantserve\.com|taboola\.com|outbrain\.com|criteo\.com|adsrvr\.org|segment\.io|mixpanel\.com|newrelic\.com|nr-data\.net)$/i;
+
+const CAPTCHA_HOST_ALLOW_RE =
+  /(?:recaptcha|hcaptcha|turnstile|challenges\.cloudflare\.com|arkoselabs|funcaptcha|captcha)/i;
+
+/**
+ * Universal filter for strictly non-essential background telemetry, autoplay media, or
+ * third-party ad/analytics beacons that slow down headless page loads without affecting
+ * layout, HTML, CSS, core JS, images, fonts, product content, XHR/fetch APIs, or CAPTCHAs.
+ */
+export function isNonEssentialTelemetryRequest(reqUrl: string, resourceType: string): boolean {
+  if (CAPTCHA_HOST_ALLOW_RE.test(reqUrl)) return false;
+  if (
+    resourceType === 'document' ||
+    resourceType === 'stylesheet' ||
+    resourceType === 'image' ||
+    resourceType === 'font' ||
+    resourceType === 'xhr' ||
+    resourceType === 'fetch'
+  ) {
+    return false;
+  }
+  if (resourceType === 'media' || resourceType === 'ping') {
+    return true;
+  }
+  try {
+    const parsed = new URL(reqUrl);
+    if (NON_ESSENTIAL_TELEMETRY_HOST_RE.test(parsed.hostname.toLowerCase())) {
+      return true;
+    }
+    if (/\/(?:beacon|pixel|collect|analytics\/|telemetry|uedata)/i.test(parsed.pathname)) {
+      return resourceType === 'other' || resourceType === 'script' || resourceType === 'eventsource';
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export interface PageReadinessResult {
+  ready: boolean;
+  timedOut: boolean;
+  durationMs: number;
+  earlyReason: 'content_ready' | 'captcha_or_block' | 'timeout' | 'error';
+  strategy: PageReadinessStrategy;
+  controlsFound?: number;
+  textChars?: number;
+}
+
+/**
+ * Universal multi-strategy, reflow-free adaptive page readiness detector.
+ * - Uses lightweight textContent & DOM structure queries (avoids repeated innerText reflows).
+ * - Immediately exits on CAPTCHA/bot-protection/maintenance gates.
+ * - Recognizes static/article/educational pages, form/registration pages, commerce catalogs,
+ *   and JS-heavy SPAs (waits briefly for hydration/skeletons to settle, never for ads/analytics).
+ */
+export async function waitForPageReady(
+  page: Page,
+  options?: { maxWaitMs?: number; pollIntervalMs?: number; minControls?: number; minTextChars?: number },
+): Promise<PageReadinessResult> {
+  const maxWaitMs = Math.max(0, options?.maxWaitMs ?? 2000);
+  const pollIntervalMs = Math.max(50, options?.pollIntervalMs ?? 120);
+  const minControls = options?.minControls ?? 3;
+  const minTextChars = options?.minTextChars ?? 120;
+  const startedAt = Date.now();
+  let lastControls = -1;
+  let lastStrategy: PageReadinessStrategy = 'unknown';
+  let lastTextChars = 0;
+
+  while (true) {
+    try {
+      const probe = await page.evaluate(
+        ({ controlsNeeded, textNeeded }) => {
+          const title = document.title || '';
+          const body = document.body;
+          const rawText = (body?.textContent || '').replace(/\s+/g, ' ').trim();
+          const textChars = rawText.length;
+          const sampleLower = `${title} ${rawText.slice(0, 700)}`.toLowerCase();
+
+          const hasCaptcha =
+            Boolean(
+              document.querySelector(
+                'form[action*="validateCaptcha"], form[action*="/errors/validateCaptcha"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .cf-turnstile',
+              ),
+            ) ||
+            /enter the characters you see below|click the button below to continue shopping|verify you are human|unusual traffic|access denied|request blocked|site maintenance|under maintenance/i.test(
+              sampleLower,
+            );
+          if (hasCaptcha) {
+            return { state: 'captcha_or_block' as const, strategy: 'blocked' as const, controls: 0, textChars };
+          }
+
+          const controls = document.querySelectorAll(
+            'a[href], button, input:not([type="hidden"]), select, textarea, [role="button"], [role="searchbox"], [role="combobox"]',
+          ).length;
+          const forms = document.querySelectorAll('form').length;
+          const formFields = Array.from(document.querySelectorAll('form')).reduce((max, formEl) => {
+            const fields = formEl.querySelectorAll(
+              'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="search"]):not([type="checkbox"]):not([type="radio"]), select, textarea',
+            ).length;
+            return Math.max(max, fields);
+          }, 0);
+          const hasMainContent = Boolean(
+            document.querySelector('main, article, [role="main"], h1, h2'),
+          );
+          const hasSpaRoot = Boolean(document.querySelector('#root, #app, #__next, [data-reactroot], app-root'));
+          const hasVisibleLoader = Boolean(
+            document.querySelector('[aria-busy="true"], .skeleton, [class*="skeleton" i], [data-loading="true"]'),
+          );
+          const looksLikeCommerce =
+            /(?:₹|Rs\.?|\$|£|€)\s?\d/.test(rawText.slice(0, 4000)) ||
+            Boolean(document.querySelector('[itemtype*="Product"], .product-card, .product-item, article.product_pod, [data-component-type="s-search-result"]'));
+          const looksLoadingText = textChars < 240 && /\b(loading|please wait|initializing|fetching)\b/i.test(sampleLower);
+
+          const strategy: 'static' | 'form' | 'commerce' | 'dynamic_spa' | 'unknown' =
+            formFields >= 2 && forms >= 1 && textChars < 6000
+              ? 'form'
+              : looksLikeCommerce
+                ? 'commerce'
+                : hasSpaRoot && (controls < controlsNeeded || hasVisibleLoader || looksLoadingText)
+                  ? 'dynamic_spa'
+                  : hasMainContent || textChars >= textNeeded
+                    ? 'static'
+                    : 'unknown';
+
+          // Form pages are usable once interactive fields are present
+          if (strategy === 'form' && controls >= 2 && (textChars >= 12 || formFields >= 2)) {
+            return { state: 'content_ready' as const, strategy, controls, textChars };
+          }
+
+          // Dynamic SPA still showing skeleton/empty shell: wait for hydration/settle
+          if (strategy === 'dynamic_spa' && (controls < controlsNeeded || hasVisibleLoader || looksLoadingText)) {
+            return { state: 'pending' as const, strategy, controls, textChars };
+          }
+
+          // Commerce or static/educational/news pages with substantive content
+          if (controls >= controlsNeeded && textChars >= textNeeded) {
+            return { state: 'content_ready' as const, strategy, controls, textChars };
+          }
+
+          // Completed document with at least minimal usable content
+          if (document.readyState === 'complete' && ((controls >= 1 && textChars >= 50) || (hasMainContent && textChars >= 80))) {
+            return { state: 'content_ready' as const, strategy, controls, textChars };
+          }
+
+          return { state: 'pending' as const, strategy, controls, textChars };
+        },
+        { controlsNeeded: minControls, textNeeded: minTextChars },
+      );
+
+      const prevControls = lastControls;
+      lastStrategy = probe.strategy;
+      lastControls = probe.controls;
+      lastTextChars = probe.textChars;
+
+      if (probe.state === 'captcha_or_block') {
+        return {
+          ready: false,
+          timedOut: false,
+          durationMs: Date.now() - startedAt,
+          earlyReason: 'captcha_or_block',
+          strategy: 'blocked',
+          controlsFound: probe.controls,
+          textChars: probe.textChars,
+        };
+      }
+
+      if (probe.state === 'content_ready') {
+        return {
+          ready: true,
+          timedOut: false,
+          durationMs: Date.now() - startedAt,
+          earlyReason: 'content_ready',
+          strategy: probe.strategy,
+          controlsFound: probe.controls,
+          textChars: probe.textChars,
+        };
+      }
+
+      // Dynamic SPA stability exit: if controls appeared and stabilized across two consecutive polls, proceed without waiting further
+      if (
+        probe.strategy === 'dynamic_spa' &&
+        prevControls > 0 &&
+        probe.controls === prevControls &&
+        probe.controls >= minControls &&
+        probe.textChars >= minTextChars &&
+        Date.now() - startedAt >= pollIntervalMs
+      ) {
+        return {
+          ready: true,
+          timedOut: false,
+          durationMs: Date.now() - startedAt,
+          earlyReason: 'content_ready',
+          strategy: 'dynamic_spa',
+          controlsFound: probe.controls,
+          textChars: probe.textChars,
+        };
+      }
+    } catch {
+      return {
+        ready: false,
+        timedOut: false,
+        durationMs: Date.now() - startedAt,
+        earlyReason: 'error',
+        strategy: lastStrategy,
+        controlsFound: Math.max(0, lastControls),
+        textChars: lastTextChars,
+      };
+    }
+
+    const remaining = maxWaitMs - (Date.now() - startedAt);
+    if (remaining <= 0) {
+      return {
+        ready: false,
+        timedOut: true,
+        durationMs: Date.now() - startedAt,
+        earlyReason: 'timeout',
+        strategy: lastStrategy,
+        controlsFound: Math.max(0, lastControls),
+        textChars: lastTextChars,
+      };
+    }
+    await page.waitForTimeout(Math.min(pollIntervalMs, remaining));
+  }
+}
 
 /**
  * Identifies external HTTP 429 rate limiting or minimal "Retry in Xs" / "Too Many Requests" throttle screens.
@@ -283,19 +518,115 @@ function emitEvent(experimentId: string, type: LiveStreamEvent['type'], payload:
   }
 }
 
-async function launchIsolatedBrowser(): Promise<Browser> {
+const SHARED_BROWSER_IDLE_TTL_MS = Math.max(
+  15_000,
+  Number(process.env.BROWSER_IDLE_TTL_MS || 60_000),
+);
+
+let sharedBrowser: Browser | null = null;
+let sharedBrowserLaunchPromise: Promise<Browser> | null = null;
+let activeBrowserContexts = 0;
+let idleBrowserTimer: NodeJS.Timeout | null = null;
+
+function clearIdleBrowserTimer(): void {
+  if (idleBrowserTimer) {
+    clearTimeout(idleBrowserTimer);
+    idleBrowserTimer = null;
+  }
+}
+
+function scheduleIdleBrowserClose(): void {
+  clearIdleBrowserTimer();
+  if (activeBrowserContexts > 0 || !sharedBrowser) return;
+  idleBrowserTimer = setTimeout(() => {
+    idleBrowserTimer = null;
+    if (activeBrowserContexts === 0 && sharedBrowser) {
+      const toClose = sharedBrowser;
+      sharedBrowser = null;
+      void toClose.close().catch(() => {});
+    }
+  }, SHARED_BROWSER_IDLE_TTL_MS);
+  idleBrowserTimer.unref?.();
+}
+
+export async function closeSharedBrowserForShutdown(): Promise<void> {
+  clearIdleBrowserTimer();
+  const toClose = sharedBrowser;
+  sharedBrowser = null;
+  sharedBrowserLaunchPromise = null;
+  if (toClose) {
+    await toClose.close().catch(() => {});
+  }
+}
+
+async function launchFreshChromium(): Promise<Browser> {
   const info = isPlaywrightAvailable();
   if (!info.available) {
     throw new Error(
       'Headless Chromium browser executable is not available in this environment. Please verify Playwright installation.',
     );
   }
-  return chromium.launch({
+  const instance = await chromium.launch({
     headless: true,
-    // Let Playwright pick its matched headless shell when resolved directly from Playwright's cache
     executablePath: info.source === 'playwright' ? undefined : info.executablePath || undefined,
     args: getBrowserLaunchArgs(),
   });
+  instance.once('disconnected', () => {
+    if (sharedBrowser === instance) {
+      sharedBrowser = null;
+    }
+  });
+  return instance;
+}
+
+/**
+ * Reuses a single Chromium process while every experiment still gets a 100% isolated
+ * BrowserContext (fresh cookies, cache, storage, history). Auto-closes after idle TTL
+ * to keep memory usage low on Render's free plan.
+ */
+export async function acquireBrowserInstance(): Promise<{
+  browser: Browser;
+  reused: boolean;
+  launchDurationMs: number;
+}> {
+  const startedAt = Date.now();
+  clearIdleBrowserTimer();
+
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    activeBrowserContexts += 1;
+    return {
+      browser: sharedBrowser,
+      reused: true,
+      launchDurationMs: Date.now() - startedAt,
+    };
+  }
+
+  sharedBrowser = null;
+  if (!sharedBrowserLaunchPromise) {
+    sharedBrowserLaunchPromise = launchFreshChromium()
+      .then((b) => {
+        sharedBrowser = b;
+        return b;
+      })
+      .finally(() => {
+        sharedBrowserLaunchPromise = null;
+      });
+  }
+
+  const browser = await sharedBrowserLaunchPromise;
+  activeBrowserContexts += 1;
+  return {
+    browser,
+    reused: false,
+    launchDurationMs: Date.now() - startedAt,
+  };
+}
+
+export function releaseBrowserInstance(): void {
+  activeBrowserContexts = Math.max(0, activeBrowserContexts - 1);
+  if (activeBrowserContexts === 0) {
+    scheduleIdleBrowserClose();
+  }
 }
 
 export async function capturePageSnapshot(
@@ -375,6 +706,7 @@ export async function capturePageSnapshot(
       const tag = el.tagName.toLowerCase();
       const inputEl = el as HTMLInputElement;
       if (tag === 'input' && inputEl.type === 'hidden') continue;
+      if (el.hidden || el.getAttribute('aria-hidden') === 'true') continue;
 
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
@@ -579,19 +911,27 @@ export async function capturePageSnapshot(
     }> = [];
     const seenTitles = new Set<string>();
 
-    const amazonCards = Array.from(
-      document.querySelectorAll('[data-component-type="s-search-result"], div.s-result-item[data-asin]'),
-    );
-    const semanticCards = amazonCards.length
+    const priceRe = /(?:₹|Rs\.?|\$|£|€)\s?\d[\d,.]*/;
+    const hasCurrencyOrProductHints =
+      priceRe.test(visibleText) ||
+      Boolean(
+        document.querySelector(
+          '[data-component-type="s-search-result"], div.s-result-item[data-asin], [itemtype*="Product"], [data-testid*="product"], .product-card, .product-item, .product-base, li.product-base, .product-wrapper, .thumbnail, article.product_pod',
+        ),
+      );
+
+    const amazonCards = hasCurrencyOrProductHints
+      ? Array.from(document.querySelectorAll('[data-component-type="s-search-result"], div.s-result-item[data-asin]'))
+      : [];
+    const semanticCards = !hasCurrencyOrProductHints || amazonCards.length
       ? []
       : Array.from(
           document.querySelectorAll(
             '[itemtype*="Product"], [data-testid*="product"], .product-card, .product-item, .product-base, li.product-base, .product-wrapper, .thumbnail, article',
           ),
         );
-    const priceRe = /(?:₹|Rs\.?|\$|£|€)\s?\d[\d,.]*/;
     const fallbackDataCards =
-      amazonCards.length || semanticCards.length
+      !hasCurrencyOrProductHints || amazonCards.length || semanticCards.length
         ? []
         : Array.from(document.querySelectorAll('[data-id], [data-sku], [data-product-id], .card')).filter((el) => {
             const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -1037,7 +1377,8 @@ async function captureScreenshotDataUrl(page: Page): Promise<string | null> {
       type: 'jpeg',
       quality: 42,
       fullPage: false,
-      timeout: 6000,
+      animations: 'disabled',
+      timeout: 5000,
     });
     return `data:image/jpeg;base64,${buf.toString('base64')}`;
   } catch {
@@ -1195,6 +1536,77 @@ async function executeExperimentLoop(
     listingLevelEvidence: null,
     productDetailRateLimited: false,
     rateLimitRetryCount: 0,
+    liveProgress: {
+      currentStep: 0,
+      currentPhase: 'launching',
+      currentAction: 'Acquiring isolated Chromium context',
+      phaseStartedAt: new Date(startTime).toISOString(),
+      lastUpdatedAt: new Date(startTime).toISOString(),
+      navigationSucceeded: null,
+      pageReady: null,
+      readinessTimedOut: false,
+      readinessStrategy: 'unknown',
+      browserLaunchDurationMs: null,
+      browserReused: false,
+      navigationDurationMs: null,
+      readinessDurationMs: null,
+      observationDurationMs: null,
+      geminiDurationMs: null,
+      actionExecutionDurationMs: null,
+      verificationDurationMs: null,
+      cumulativeObservationMs: 0,
+      cumulativeGeminiMs: 0,
+      cumulativeActionExecutionMs: 0,
+      cumulativeVerificationMs: 0,
+      totalElapsedMs: 0,
+      lastPhaseMessage: 'Preparing isolated Chromium browser context...',
+      blockedSubresourcesCount: 0,
+      dnsLookupsPerformed: 0,
+      dnsCacheHits: 0,
+      jsErrorsCount: 0,
+      staleElementRetries: 0,
+    },
+  };
+  let blockedSubresourcesCount = 0;
+  let jsErrorsCount = 0;
+  let staleElementRetries = 0;
+  const recentJsErrors: string[] = [];
+  let browserAcquired = false;
+  const dnsStatsAtStart = getDnsValidationStats();
+
+  const liveProgress: LiveExecutionProgress = executionTrace.liveProgress!;
+  const syncLiveProgress = (
+    patch: Partial<LiveExecutionProgress>,
+    options?: { persist?: boolean; emit?: boolean },
+  ) => {
+    const nowIso = new Date().toISOString();
+    const dnsNow = getDnsValidationStats();
+    Object.assign(liveProgress, patch, {
+      lastUpdatedAt: nowIso,
+      totalElapsedMs: Date.now() - startTime,
+      blockedSubresourcesCount,
+      dnsLookupsPerformed: Math.max(0, dnsNow.lookups - dnsStatsAtStart.lookups),
+      dnsCacheHits: Math.max(0, dnsNow.cacheHits - dnsStatsAtStart.cacheHits),
+      jsErrorsCount,
+      staleElementRetries,
+    });
+    if (patch.currentPhase) {
+      liveProgress.phaseStartedAt = nowIso;
+    }
+    if (options?.persist !== false) {
+      updateExperimentProgress(experimentId, {
+        executionTimeMs: liveProgress.totalElapsedMs,
+        executionTrace,
+      });
+    }
+    if (options?.emit !== false) {
+      emitEvent(experimentId, 'status', {
+        status: 'running',
+        executionMode,
+        message: liveProgress.lastPhaseMessage || liveProgress.currentAction || liveProgress.currentPhase,
+        liveProgress: { ...liveProgress },
+      });
+    }
   };
 
   const boilerplateTitleRe = /^(test sites|all products|home|shop|catalogue|catalog|store|welcome|products|laptops|computers|books|menu|search)$/i;
@@ -1249,27 +1661,51 @@ async function executeExperimentLoop(
       actionSuccessRate: rate,
       executionTimeMs: Date.now() - startTime,
       finalScreenshotRef,
+      executionTrace,
     });
-    emitEvent(experimentId, 'action', { action, executionMode, actionSuccessRate: rate });
+    emitEvent(experimentId, 'action', {
+      action,
+      executionMode,
+      actionSuccessRate: rate,
+      liveProgress: { ...liveProgress },
+    });
   };
 
   try {
-    emitEvent(experimentId, 'status', { status: 'running', executionMode, message: 'Launching isolated Chromium browser context...' });
+    syncLiveProgress({
+      currentStep: 0,
+      currentPhase: 'launching',
+      currentAction: 'Acquiring isolated Chromium context',
+      lastPhaseMessage: 'Launching or reusing Chromium browser with a fresh isolated context...',
+    });
 
-    browser = await launchIsolatedBrowser();
+    const acquired = await acquireBrowserInstance();
+    browser = acquired.browser;
+    browserAcquired = true;
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
       userAgent: 'SyntheticUserLab/1.0 (Academic Usability Research Bot)',
       ignoreHTTPSErrors: false,
     });
-    context.setDefaultTimeout(12000);
+    context.setDefaultTimeout(10000);
 
     let page = await context.newPage();
+    syncLiveProgress(
+      {
+        browserLaunchDurationMs: acquired.launchDurationMs,
+        browserReused: acquired.reused,
+        lastPhaseMessage: acquired.reused
+          ? `Reused warm Chromium process (${acquired.launchDurationMs}ms) with fresh isolated context.`
+          : `Launched fresh Chromium process (${acquired.launchDurationMs}ms).`,
+      },
+      { persist: false, emit: false },
+    );
+
     const tabStack: Page[] = [];
     const rateLimitRetriedHosts = new Set<string>();
     const confirmedRateLimitedHosts = new Set<string>();
 
-    // Track main-frame HTTP status codes and Retry-After header across active tabs
+    // Track main-frame HTTP status codes, Retry-After header, dialogs, and runtime JS errors
     let lastHttpStatus: number | null = null;
     let lastRetryAfterSec: number | null = null;
     const recentDialogs: string[] = [];
@@ -1294,6 +1730,14 @@ async function executeExperimentLoop(
         const msg = dialog.message().replace(/\s+/g, ' ').trim().slice(0, 220);
         recentDialogs.push(`Browser dialog (${dialog.type()}): "${msg}"`);
         await dialog.dismiss().catch(() => {});
+      });
+      target.on('pageerror', (err) => {
+        jsErrorsCount += 1;
+        const msg = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').trim().slice(0, 140);
+        if (msg) {
+          recentJsErrors.push(msg);
+          if (recentJsErrors.length > 5) recentJsErrors.shift();
+        }
       });
     };
     attachActivePageListeners(page);
@@ -1341,7 +1785,16 @@ async function executeExperimentLoop(
         return;
       }
       if (reqUrl.startsWith('http://') || reqUrl.startsWith('https://')) {
-        const check = await validatePublicUrl(reqUrl, { skipDns: false });
+        const resourceType = route.request().resourceType();
+        if (!input.isDemoTarget && isNonEssentialTelemetryRequest(reqUrl, resourceType)) {
+          blockedSubresourcesCount += 1;
+          await route.abort('blockedbyclient');
+          return;
+        }
+        const check = await validatePublicUrl(reqUrl, {
+          skipDns: false,
+          bypassDnsCache: false,
+        });
         if (!check.valid) {
           await route.abort('blockedbyclient');
           return;
@@ -1356,35 +1809,126 @@ async function executeExperimentLoop(
       await route.abort('blockedbyclient');
     });
 
-    // Initial navigation
+    // Initial navigation (strictly distinguish navigation success vs page readiness)
+    const isDemoUrl =
+      input.isDemoTarget || isDemoCampusConnectUrl(input.websiteUrl) || isDemoShopSmartUrl(input.websiteUrl);
     const navStart = Date.now();
+    syncLiveProgress({
+      currentStep: 1,
+      currentPhase: 'navigating',
+      currentAction: `Navigating to ${input.websiteUrl}`,
+      lastPhaseMessage: `Opening ${input.websiteUrl} (domcontentloaded)...`,
+    });
+    let initialNavigationSucceeded = false;
+    let cachedNextSnapshot: PageSnapshot | null = null;
     try {
-      const navResp = input.isDemoTarget || isDemoCampusConnectUrl(input.websiteUrl) || isDemoShopSmartUrl(input.websiteUrl)
-        ? await page.goto(`${demoOrigin}/`, {
-            waitUntil: 'domcontentloaded',
-            timeout: 12000,
-          })
-        : await page.goto(input.websiteUrl, { waitUntil: 'domcontentloaded', timeout: 22000 });
-      if (navResp) lastHttpStatus = navResp.status();
-      await page.waitForTimeout(input.isDemoTarget || isDemoCampusConnectUrl(input.websiteUrl) || isDemoShopSmartUrl(input.websiteUrl) ? 300 : 900);
+      let navTimedOutButUsable = false;
+      try {
+        const navResp = isDemoUrl
+          ? await page.goto(`${demoOrigin}/`, {
+              waitUntil: 'domcontentloaded',
+              timeout: 12000,
+            })
+          : await page.goto(input.websiteUrl, { waitUntil: 'domcontentloaded', timeout: 18000 });
+        initialNavigationSucceeded = true;
+        if (navResp) lastHttpStatus = navResp.status();
+      } catch (gotoErr) {
+        const msg = gotoErr instanceof Error ? gotoErr.message : String(gotoErr);
+        // On slow external websites whose HTML already streamed in, verify usability before hard-failing
+        if (/timeout/i.test(msg)) {
+          const probe = await waitForPageReady(page, { maxWaitMs: 600, pollIntervalMs: 100 });
+          if (probe.ready || probe.earlyReason === 'captcha_or_block') {
+            navTimedOutButUsable = true;
+          } else {
+            throw gotoErr;
+          }
+        } else {
+          throw gotoErr;
+        }
+      }
+      const navDurationMs = Date.now() - navStart;
 
-      const shot = await captureScreenshotDataUrl(page);
+      syncLiveProgress({
+        currentStep: 1,
+        currentPhase: 'readiness_check',
+        currentAction: 'Checking page readiness',
+        navigationSucceeded: initialNavigationSucceeded,
+        navigationDurationMs: navDurationMs,
+        lastPhaseMessage: navTimedOutButUsable
+          ? `Navigation timed out after ${(navDurationMs / 1000).toFixed(1)}s, checking already-streamed content...`
+          : `DOM loaded in ${(navDurationMs / 1000).toFixed(1)}s. Checking intelligent page readiness...`,
+      });
+
+      const readiness = await waitForPageReady(page, {
+        maxWaitMs: isDemoUrl ? 400 : 2000,
+        pollIntervalMs: 100,
+      });
+
+      const verifyStart = Date.now();
+      const [shot, initialSnap] = await Promise.all([
+        captureScreenshotDataUrl(page),
+        capturePageSnapshot(page, { httpStatus: lastHttpStatus }).catch(() => null),
+      ]);
+      const verifyDurationMs = Date.now() - verifyStart;
+      if (initialSnap) {
+        cachedNextSnapshot = initialSnap;
+      }
+
+      const pageTitle = initialSnap?.title || (await page.title().catch(() => ''));
+      const displayNavUrl = input.isDemoTarget ? demoDisplayOrigin : page.url();
+      const readinessNote = readiness.earlyReason === 'captcha_or_block'
+        ? 'Access/verification gate detected immediately.'
+        : readiness.ready
+          ? `Page ready (${readiness.strategy}) in ${readiness.durationMs}ms.`
+          : readiness.timedOut
+            ? `Navigation completed, but page readiness timed out after ${readiness.durationMs}ms (${readiness.strategy}; continuing with current DOM).`
+            : `Readiness check finished (${readiness.earlyReason}, ${readiness.durationMs}ms).`;
+
+      syncLiveProgress(
+        {
+          currentStep: 1,
+          currentPhase: 'readiness_check',
+          currentAction: `Loaded ${pageTitle || displayNavUrl}`,
+          navigationSucceeded: initialNavigationSucceeded,
+          pageReady: readiness.ready,
+          readinessTimedOut: readiness.timedOut,
+          readinessStrategy: readiness.strategy,
+          navigationDurationMs: navDurationMs,
+          readinessDurationMs: readiness.durationMs,
+          verificationDurationMs: verifyDurationMs,
+          cumulativeVerificationMs: liveProgress.cumulativeVerificationMs + verifyDurationMs,
+          lastPhaseMessage: readinessNote,
+        },
+        { persist: false, emit: false },
+      );
+
       pushAction({
         actionNumber: 1,
         actionType: 'navigate',
         targetElement: input.websiteUrl,
         reasoningSummary: `Opened target URL in an isolated Chromium viewport to begin ${input.condition} evaluation.`,
-        observation: `Loaded "${await page.title()}" (HTTP ${lastHttpStatus ?? 'unknown'}, ${input.isDemoTarget ? demoDisplayOrigin : page.url()}).`,
+        observation: `${navTimedOutButUsable ? 'Navigation timed out on trailing resources, but streamed DOM was usable. ' : ''}Loaded "${pageTitle}" (HTTP ${lastHttpStatus ?? 'unknown'}, ${displayNavUrl}). Launch: ${liveProgress.browserLaunchDurationMs ?? 0}ms${liveProgress.browserReused ? ' (warm)' : ''}, Nav: ${navDurationMs}ms. ${readinessNote}`,
         status: 'success',
         decisionSource: 'browser_layer',
         timestamp: new Date().toISOString(),
-        pageUrl: input.isDemoTarget ? demoDisplayOrigin : page.url(),
-        pageTitle: await page.title(),
+        pageUrl: displayNavUrl,
+        pageTitle,
         screenshotRef: shot,
         durationMs: Date.now() - navStart,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Navigation failed';
+      const navDurationMs = Date.now() - navStart;
+      syncLiveProgress({
+        currentStep: 1,
+        currentPhase: 'failed',
+        currentAction: 'Initial navigation failed',
+        navigationSucceeded: initialNavigationSucceeded,
+        pageReady: false,
+        readinessTimedOut: false,
+        navigationDurationMs: navDurationMs,
+        lastPhaseMessage: `Initial navigation failed after ${(navDurationMs / 1000).toFixed(1)}s: ${msg.slice(0, 140)}`,
+      });
       pushAction({
         actionNumber: 1,
         actionType: 'navigate',
@@ -1395,14 +1939,14 @@ async function executeExperimentLoop(
         timestamp: new Date().toISOString(),
         pageUrl: input.websiteUrl,
         errorDetails: msg.slice(0, 300),
-        durationMs: Date.now() - navStart,
+        durationMs: navDurationMs,
       });
       finalStatus = 'failed';
       stopReason = `Initial navigation failed: ${msg.slice(0, 220)}`;
       throw new Error(stopReason);
     }
 
-    // Track repeated signatures for loop detection & bounded DOM recovery attempts
+    // Track repeated signatures for loop detection & bounded DOM recovery
     const recentSignatures: string[] = [];
     let domRecoveryAttempts = 0;
 
@@ -1419,14 +1963,37 @@ async function executeExperimentLoop(
       }
 
       const stepStart = Date.now();
-      let snapshot = await capturePageSnapshot(page, { httpStatus: lastHttpStatus });
+      const obsStart = Date.now();
+      syncLiveProgress({
+        currentStep: step,
+        currentPhase: 'observing',
+        currentAction: `Observing page state (Step ${step})`,
+        lastPhaseMessage: cachedNextSnapshot
+          ? `Reusing post-scroll DOM snapshot (Step ${step})...`
+          : `Extracting interactive DOM elements & content (Step ${step})...`,
+      });
+
+      let snapshot: PageSnapshot;
+      if (cachedNextSnapshot) {
+        snapshot = cachedNextSnapshot;
+        cachedNextSnapshot = null;
+      } else {
+        snapshot = await capturePageSnapshot(page, { httpStatus: lastHttpStatus });
+      }
       // Bounded recovery re-inspection when a dynamic page has not yet rendered controls
       if (!snapshot.hasCaptchaOrBlock && snapshot.interactiveElements.length < 2 && domRecoveryAttempts < 2) {
         domRecoveryAttempts += 1;
-        await page.waitForTimeout(1200);
-        await page.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+        await waitForPageReady(page, { maxWaitMs: 1200, pollIntervalMs: 120, minControls: 2, minTextChars: 80 });
         snapshot = await capturePageSnapshot(page, { httpStatus: lastHttpStatus });
       }
+      const obsDurationMs = Date.now() - obsStart;
+      syncLiveProgress(
+        {
+          observationDurationMs: obsDurationMs,
+          cumulativeObservationMs: liveProgress.cumulativeObservationMs + obsDurationMs,
+        },
+        { persist: false, emit: false },
+      );
 
       // After bounded DOM recovery, classify completely blank / unrendered pages explicitly as empty/inaccessible
       if (
@@ -1654,6 +2221,19 @@ async function executeExperimentLoop(
         recordObservedProductDetail(snapshot.productDetail, displayUrl);
       }
 
+      const geminiStart = Date.now();
+      const usingFallbackNow = geminiCircuitOpen || geminiRateLimited;
+      syncLiveProgress({
+        currentStep: step,
+        currentPhase: 'awaiting_gemini',
+        currentAction: usingFallbackNow
+          ? `Planning fallback action (Step ${step})`
+          : `Requesting Gemini AI decision (Step ${step})`,
+        lastPhaseMessage: usingFallbackNow
+          ? `Gemini unavailable — selecting deterministic fallback action for Step ${step}.`
+          : `Sending page observation${input.condition !== 'E1' ? ` + ${input.persona.code} persona instructions` : ''} to Gemini (${executionTrace.geminiModel})...`,
+      });
+
       const decision = await decideNextAgentAction({
         taskDescription: input.taskDescription,
         condition: input.condition,
@@ -1662,11 +2242,21 @@ async function executeExperimentLoop(
         history: recordedActions,
         stepNumber: step - 1,
         maxSteps: input.maxSteps,
-        forceFallback: geminiCircuitOpen || geminiRateLimited,
+        forceFallback: usingFallbackNow,
         observedProducts,
         deadlineAtMs: sessionDeadlineAtMs,
         signal,
       });
+
+      const geminiDurationMs = Date.now() - geminiStart;
+      syncLiveProgress(
+        {
+          geminiDurationMs: decision.apiMeta?.attempted ? (decision.apiMeta.latencyMs ?? geminiDurationMs) : 0,
+          cumulativeGeminiMs:
+            liveProgress.cumulativeGeminiMs + (decision.apiMeta?.attempted ? (decision.apiMeta.latencyMs ?? geminiDurationMs) : 0),
+        },
+        { persist: false, emit: false },
+      );
 
       if (signal.aborted) {
         finalStatus = 'stopped';
@@ -2051,15 +2641,49 @@ async function executeExperimentLoop(
         }
       }
 
+      const actionExecStart = Date.now();
+      syncLiveProgress({
+        currentStep: step,
+        currentPhase: 'executing_action',
+        currentAction: `${execType}: ${execTargetDesc}`.slice(0, 120),
+        lastPhaseMessage: `Executing browser action "${execType}" on "${execTargetDesc.slice(0, 60)}"...`,
+      });
+
+      const runWithStaleRetry = async <T>(fn: () => Promise<T>): Promise<T> => {
+        try {
+          return await fn();
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/detached|not attached|stale|intercepts pointer|target closed/i.test(msg)) {
+            throw err;
+          }
+          staleElementRetries += 1;
+          await page.waitForTimeout(100);
+          return await fn();
+        }
+      };
+
+      const jsErrorsBeforeAction = jsErrorsCount;
+
       try {
         if (execType === 'click' && decision.targetRefId) {
           const urlBeforeClick = page.url();
+          const clickedMeta = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
+          const mayOpenPopup =
+            clickedMeta?.tag === 'a' ||
+            clickedMeta?.role === 'link' ||
+            !clickedMeta;
+          const isToggleControl =
+            clickedMeta?.type === 'checkbox' || clickedMeta?.type === 'radio';
           const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
-          await locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
+          await locator.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
 
-          const popupPromise = context.waitForEvent('page', { timeout: 3500 }).catch(() => null);
+          const popupPromise = mayOpenPopup
+            ? context.waitForEvent('page', { timeout: 1500 }).catch(() => null)
+            : Promise.resolve(null);
           const pagesBefore = new Set(context.pages());
           let popupPage: Page | null = null;
+          const sameTabTimeoutMs = isToggleControl ? 450 : mayOpenPopup ? 1600 : 800;
           const sameTabChangePromise = page
             .waitForFunction(
               (prevUrl: string) =>
@@ -2070,21 +2694,26 @@ async function executeExperimentLoop(
                   return s.display !== 'none' && s.visibility !== 'hidden' && (el.textContent || '').trim().length > 0;
                 }),
               urlBeforeClick,
-              { timeout: 3500 },
+              { timeout: sameTabTimeoutMs },
             )
             .then(() => 'same_tab' as const)
             .catch(() => 'timeout' as const);
 
-          await locator.click({ timeout: 8000 });
+          await runWithStaleRetry(() => locator.click({ timeout: 7000 }));
 
-          // Race new-tab (target="_blank" / window.open) against same-tab navigation/modal so neither adds unnecessary wait
-          const winner = await Promise.race([
-            popupPromise.then((p) => (p ? { kind: 'popup' as const, page: p } : new Promise<never>(() => {}))),
-            sameTabChangePromise.then((kind) => ({ kind })),
-          ]);
-          if (winner.kind === 'popup') {
-            popupPage = winner.page;
+          // Race new-tab (target="_blank" / window.open) against same-tab navigation/modal without stalling on in-page controls
+          if (mayOpenPopup) {
+            const winner = await Promise.race([
+              popupPromise.then((p) => (p ? { kind: 'popup' as const, page: p } : new Promise<never>(() => {}))),
+              sameTabChangePromise.then((kind) => ({ kind })),
+            ]);
+            if (winner.kind === 'popup') {
+              popupPage = winner.page;
+            } else {
+              popupPage = context.pages().find((p) => !pagesBefore.has(p) && !p.isClosed()) || null;
+            }
           } else {
+            await sameTabChangePromise;
             popupPage = context.pages().find((p) => !pagesBefore.has(p) && !p.isClosed()) || null;
           }
 
@@ -2104,7 +2733,7 @@ async function executeExperimentLoop(
             };
             popupPage.on('response', onPopupResp);
             await popupPage.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-            await popupPage.waitForTimeout(500);
+            await waitForPageReady(popupPage, { maxWaitMs: input.isDemoTarget ? 300 : 900, pollIntervalMs: 100 });
             popupPage.off('response', onPopupResp);
             const popupRawUrl = popupPage.url();
             // Close any additional stray popup tabs opened by the same click
@@ -2139,8 +2768,10 @@ async function executeExperimentLoop(
               await popupPage.close().catch(() => {});
             }
           } else {
-            await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-            await page.waitForTimeout(600);
+            await page.waitForLoadState('domcontentloaded', { timeout: 9000 }).catch(() => {});
+            if (!isToggleControl) {
+              await waitForPageReady(page, { maxWaitMs: input.isDemoTarget ? 250 : 750, pollIntervalMs: 100 });
+            }
           }
 
           if (recentDialogs.length > 0) {
@@ -2181,9 +2812,8 @@ async function executeExperimentLoop(
           const query = String(decision.inputValue ?? '').trim();
           const urlBefore = page.url();
           const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
-          await locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-          await locator.fill(query, { timeout: 8000 });
-          await page.waitForTimeout(200);
+          await locator.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+          await locator.fill(query, { timeout: 7000 });
           const submitBtn = snapshot.interactiveElements.find(
             (e) =>
               e.isSearchControl &&
@@ -2198,14 +2828,14 @@ async function executeExperimentLoop(
             await locator.press('Enter', { timeout: 6000 });
           }
           await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
-          await page.waitForTimeout(800);
+          await waitForPageReady(page, { maxWaitMs: input.isDemoTarget ? 300 : 1200, pollIntervalMs: 100 });
           const urlAfter = page.url();
           actionObservation = `${actionObservation} Searched "${query}" (${urlBefore !== urlAfter ? `navigated to ${urlAfter}` : 'submitted on current page'}).`.trim();
         } else if (execType === 'type' && decision.targetRefId) {
           const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
-          await locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-          await locator.fill(String(decision.inputValue ?? ''), { timeout: 8000 });
-          await page.waitForTimeout(350);
+          await locator.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+          await runWithStaleRetry(() => locator.fill(String(decision.inputValue ?? ''), { timeout: 7000 }));
+          await page.waitForTimeout(80);
           const verifiedVal = await locator.inputValue({ timeout: 3000 }).catch(() => null);
           if (verifiedVal !== null) {
             actionObservation = `${actionObservation} Verified field value="${verifiedVal.slice(0, 60)}".`.trim();
@@ -2213,17 +2843,20 @@ async function executeExperimentLoop(
         } else if (execType === 'select' && decision.targetRefId) {
           const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
           const val = String(decision.inputValue ?? '');
-          try {
-            await locator.selectOption({ label: val }, { timeout: 6000 });
-          } catch {
-            await locator.selectOption({ value: val }, { timeout: 6000 });
-          }
-          await page.waitForTimeout(350);
+          await runWithStaleRetry(async () => {
+            try {
+              await locator.selectOption({ label: val }, { timeout: 6000 });
+            } catch {
+              await locator.selectOption({ value: val }, { timeout: 6000 });
+            }
+          });
+          await page.waitForTimeout(80);
         } else if (execType === 'scroll') {
           const delta = decision.inputValue === 'up' ? -600 : 650;
           await page.evaluate((y) => window.scrollBy(0, y), delta);
-          await page.waitForTimeout(600);
-          const afterScrollSnap = await capturePageSnapshot(page);
+          await page.waitForTimeout(250);
+          const afterScrollSnap = await capturePageSnapshot(page, { httpStatus: lastHttpStatus });
+          cachedNextSnapshot = afterScrollSnap;
           const movedPx = afterScrollSnap.scrollY - beforeScrollY;
           const newHeight = afterScrollSnap.scrollHeight > beforeHeight;
           const newText = afterScrollSnap.bodyExcerpt.length > beforeBodyLen + 20;
@@ -2246,8 +2879,10 @@ async function executeExperimentLoop(
           }
           if (key === 'Enter') {
             await page.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => {});
+            await waitForPageReady(page, { maxWaitMs: input.isDemoTarget ? 300 : 1000, pollIntervalMs: 100 });
+          } else {
+            await page.waitForTimeout(150);
           }
-          await page.waitForTimeout(900);
         } else if (execType === 'go_back') {
           if (tabStack.length > 0) {
             const closingTab = page;
@@ -2257,13 +2892,13 @@ async function executeExperimentLoop(
             closingTab.removeAllListeners();
             await closingTab.close().catch(() => {});
             await page.bringToFront().catch(() => {});
-            await page.waitForTimeout(300);
+            await page.waitForTimeout(120);
             const restoredUrl = input.isDemoTarget ? page.url().replace(demoOrigin, demoDisplayOrigin) : page.url();
             actionObservation = `Closed product tab and returned to previous listings tab (${restoredUrl}).`;
           } else {
             const beforeBackUrl = page.url();
             await page.goBack({ waitUntil: 'domcontentloaded', timeout: 10000 }).catch(() => null);
-            await page.waitForTimeout(500);
+            await waitForPageReady(page, { maxWaitMs: input.isDemoTarget ? 250 : 800, pollIntervalMs: 100 });
             if (page.url() === beforeBackUrl) {
               actionObservation = `Browser history go_back kept URL unchanged at ${input.isDemoTarget ? beforeBackUrl.replace(demoOrigin, demoDisplayOrigin) : beforeBackUrl}.`;
             } else {
@@ -2273,7 +2908,7 @@ async function executeExperimentLoop(
         } else if (execType === 'wait') {
           await page.waitForTimeout(1000);
         } else if (execType === 'inspect') {
-          await page.waitForTimeout(250);
+          await page.waitForTimeout(80);
         } else if (execType === 'navigate' && decision.inputValue) {
           const check = await validatePublicUrl(decision.inputValue, { skipDns: false });
           if (!check.valid || check.isDemoTarget) {
@@ -2281,7 +2916,7 @@ async function executeExperimentLoop(
             errorDetails = check.error || 'Navigation target blocked by SSRF policy.';
           } else {
             await page.goto(check.normalizedUrl!, { waitUntil: 'domcontentloaded', timeout: 16000 });
-            await page.waitForTimeout(600);
+            await waitForPageReady(page, { maxWaitMs: 1200, pollIntervalMs: 100 });
           }
         } else {
           actionStatus = 'failed';
@@ -2293,11 +2928,41 @@ async function executeExperimentLoop(
         errorDetails = (err instanceof Error ? err.message : String(err)).slice(0, 260);
       }
 
-      const afterShot = await captureScreenshotDataUrl(page);
+      if (jsErrorsCount > jsErrorsBeforeAction && recentJsErrors.length > 0) {
+        actionObservation = `${actionObservation} [JS runtime error observed: ${recentJsErrors[recentJsErrors.length - 1]}]`.trim();
+      }
+
+      const actionExecDurationMs = Date.now() - actionExecStart;
+      const verifyStart = Date.now();
+
+      // Capture screenshot evidence AND next-step DOM snapshot concurrently so verification
+      // matches the exact observed state without adding a second sequential round-trip.
+      const shouldPrecaptureNext = !cachedNextSnapshot && step < input.maxSteps + 1 && !signal.aborted;
+      const [afterShot, precapturedSnap] = await Promise.all([
+        captureScreenshotDataUrl(page),
+        shouldPrecaptureNext
+          ? capturePageSnapshot(page, { httpStatus: lastHttpStatus }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (precapturedSnap) {
+        cachedNextSnapshot = precapturedSnap;
+      }
+      const verifyDurationMs = Date.now() - verifyStart;
+
+      syncLiveProgress(
+        {
+          actionExecutionDurationMs: actionExecDurationMs,
+          cumulativeActionExecutionMs: liveProgress.cumulativeActionExecutionMs + actionExecDurationMs,
+          verificationDurationMs: verifyDurationMs,
+          cumulativeVerificationMs: liveProgress.cumulativeVerificationMs + verifyDurationMs,
+        },
+        { persist: false, emit: false },
+      );
+
       const afterUrl = input.isDemoTarget
         ? page.url().replace(demoOrigin, demoDisplayOrigin)
         : page.url();
-      const afterTitle = await page.title().catch(() => snapshot.title);
+      const afterTitle = precapturedSnap?.title || (await page.title().catch(() => snapshot.title));
 
       pushAction({
         actionNumber: step,
@@ -2354,7 +3019,9 @@ async function executeExperimentLoop(
       }
       await context.close().catch(() => {});
     }
-    if (browser) await browser.close().catch(() => {});
+    if (browserAcquired) {
+      releaseBrowserInstance();
+    }
   }
 
   // Evidence-based Nielsen Heuristic Evaluation
@@ -2416,6 +3083,12 @@ async function executeExperimentLoop(
     executionTrace.e3ConstraintsSent = input.condition === 'E3' ? false : null;
     executionTrace.e3ConstraintsVerified = input.condition === 'E3' ? 'not_applied' : 'not_applicable';
   }
+
+  syncLiveProgress({
+    currentPhase: 'evaluating',
+    currentAction: 'Running Nielsen heuristic evaluation',
+    lastPhaseMessage: 'Evaluating recorded evidence against Nielsen heuristics...',
+  });
 
   const evalResult = await evaluateExperimentHeuristics({
     experiment: {
@@ -2533,6 +3206,22 @@ async function executeExperimentLoop(
   executionTrace.personaExclusionReason = canonical.personaComparisonIncluded
     ? null
     : canonical.researchEligibilityReason;
+
+  const terminalPhase: ExecutionPhase =
+    finalStatus === 'completed'
+      ? 'completed'
+      : finalStatus === 'stopped'
+        ? 'stopped'
+        : 'failed';
+  syncLiveProgress(
+    {
+      currentPhase: terminalPhase,
+      currentAction: stopReason || `Finished (${finalStatus})`,
+      totalElapsedMs: executionTimeMs,
+      lastPhaseMessage: stopReason || `Session finished with status: ${finalStatus}.`,
+    },
+    { persist: false, emit: false },
+  );
 
   finalizeExperiment({
     experimentId,

@@ -1,6 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Square, FileText } from 'lucide-react';
-import type { ExperimentRecord } from '../../shared/types.ts';
+import type { ExecutionPhase, ExperimentRecord } from '../../shared/types.ts';
 import { deriveCanonicalExecutionMetadata } from '../../shared/executionMetadata.ts';
 import { LabRobot, type RobotMood } from '../components/LabRobot.tsx';
 import {
@@ -22,6 +22,33 @@ interface LiveMonitorPageProps {
   onNewExperiment: () => void;
 }
 
+function formatPhaseLabel(phase: ExecutionPhase): string {
+  switch (phase) {
+    case 'launching':
+      return 'Launching browser';
+    case 'navigating':
+      return 'Navigating to target';
+    case 'readiness_check':
+      return 'Checking page readiness';
+    case 'observing':
+      return 'Observing page DOM';
+    case 'awaiting_gemini':
+      return 'Awaiting AI decision';
+    case 'executing_action':
+      return 'Executing action';
+    case 'evaluating':
+      return 'Evaluating heuristics';
+    case 'completed':
+      return 'Completed';
+    case 'stopped':
+      return 'Stopped';
+    case 'failed':
+      return 'Ended with error';
+    default:
+      return phase;
+  }
+}
+
 export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
   experiment,
   streamStatus,
@@ -30,6 +57,15 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
   onOpenEvaluation,
   onNewExperiment,
 }) => {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const isExpRunning = experiment?.status === 'running' || experiment?.status === 'queued';
+
+  useEffect(() => {
+    if (!isExpRunning) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [isExpRunning]);
+
   if (!experiment) {
     return (
       <div className="space-y-6">
@@ -50,6 +86,15 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
 
   const meta = experiment.canonical || deriveCanonicalExecutionMetadata(experiment);
   const isRunning = experiment.status === 'running' || experiment.status === 'queued';
+  const liveProgress = experiment.executionTrace?.liveProgress || null;
+  const startedAtMs = Date.parse(experiment.startedAt);
+  const liveElapsedMs = isRunning && Number.isFinite(startedAtMs)
+    ? Math.max(experiment.metrics.executionTimeMs, liveProgress?.totalElapsedMs ?? 0, nowMs - startedAtMs)
+    : experiment.metrics.executionTimeMs;
+  const phaseUpdatedAtMs = liveProgress?.lastUpdatedAt ? Date.parse(liveProgress.lastUpdatedAt) : NaN;
+  const phaseIdleMs = isRunning && Number.isFinite(phaseUpdatedAtMs) ? Math.max(0, nowMs - phaseUpdatedAtMs) : 0;
+  const isSlowPhase = isRunning && phaseIdleMs >= 8000 && phaseIdleMs < 25000;
+  const isPossiblyStuck = isRunning && phaseIdleMs >= 25000;
   const latestAction = experiment.actions[experiment.actions.length - 1];
   const latestScreenshot =
     [...experiment.actions].reverse().find((a) => Boolean(a.screenshotRef))?.screenshotRef ||
@@ -140,6 +185,148 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
           </p>
         </div>
       </div>
+
+      {/* Live Execution Phase & Timing Breakdown */}
+      {(liveProgress || isRunning) && (
+        <section
+          aria-label="Execution Timing Breakdown"
+          className="bg-[#fffdf9] border border-[#e2d5c4] rounded-xl px-5 py-3.5 text-xs space-y-2.5"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 min-w-0">
+              <span className="font-semibold text-[#261a13]">
+                {isRunning
+                  ? `Step ${liveProgress?.currentStep || Math.max(1, experiment.actions.length)}: ${liveProgress ? formatPhaseLabel(liveProgress.currentPhase) : 'Starting session'}`
+                  : 'Execution Timing Breakdown'}
+              </span>
+              {liveProgress?.currentAction && isRunning && (
+                <span className="text-[#6f5646] truncate max-w-[380px]">
+                  {liveProgress.currentAction}
+                </span>
+              )}
+              {isSlowPhase && (
+                <span className="text-[#8c6a43] font-medium">
+                  Active — waiting {(phaseIdleMs / 1000).toFixed(0)}s on current phase
+                </span>
+              )}
+              {isPossiblyStuck && (
+                <span className="text-[#8c4a42] font-semibold">
+                  No phase update for {(phaseIdleMs / 1000).toFixed(0)}s — check target response or stop run
+                </span>
+              )}
+            </div>
+            {liveProgress && (
+              <span className="font-mono tabular-nums text-[#6f5646] whitespace-nowrap">
+                Nav: {liveProgress.navigationSucceeded === true ? 'succeeded' : liveProgress.navigationSucceeded === false ? 'failed' : 'pending'}
+                {liveProgress.navigationSucceeded !== null && (
+                  <>
+                    {' · '}
+                    Ready: {liveProgress.pageReady === true ? 'yes' : liveProgress.readinessTimedOut ? 'timed out' : liveProgress.pageReady === false ? 'no' : 'checking'}
+                  </>
+                )}
+                {liveProgress.readinessStrategy && liveProgress.readinessStrategy !== 'unknown' && (
+                  <> · {liveProgress.readinessStrategy.replace('_', ' ')}</>
+                )}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 pt-2 border-t border-[#efe5d8]">
+            <div>
+              <p className="text-[#7d6554]">Launch</p>
+              <p className="mt-0.5 font-mono tabular-nums font-medium text-[#261a13]">
+                {liveProgress?.browserLaunchDurationMs != null
+                  ? `${formatDuration(liveProgress.browserLaunchDurationMs)}${liveProgress.browserReused ? ' (warm)' : ''}`
+                  : '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#7d6554]">Navigation</p>
+              <p className="mt-0.5 font-mono tabular-nums font-medium text-[#261a13]">
+                {liveProgress?.navigationDurationMs != null ? formatDuration(liveProgress.navigationDurationMs) : '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#7d6554]">Readiness</p>
+              <p className="mt-0.5 font-mono tabular-nums font-medium text-[#261a13]">
+                {liveProgress?.readinessDurationMs != null ? formatDuration(liveProgress.readinessDurationMs) : '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#7d6554]">Observation</p>
+              <p className="mt-0.5 font-mono tabular-nums font-medium text-[#261a13]">
+                {liveProgress && liveProgress.cumulativeObservationMs > 0
+                  ? formatDuration(liveProgress.cumulativeObservationMs)
+                  : liveProgress?.observationDurationMs != null
+                    ? formatDuration(liveProgress.observationDurationMs)
+                    : '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#7d6554]">Gemini AI</p>
+              <p className="mt-0.5 font-mono tabular-nums font-medium text-[#261a13]">
+                {liveProgress && liveProgress.cumulativeGeminiMs > 0
+                  ? formatDuration(liveProgress.cumulativeGeminiMs)
+                  : liveProgress?.geminiDurationMs != null && liveProgress.geminiDurationMs > 0
+                    ? formatDuration(liveProgress.geminiDurationMs)
+                    : '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#7d6554]">Action Exec</p>
+              <p className="mt-0.5 font-mono tabular-nums font-medium text-[#261a13]">
+                {liveProgress && liveProgress.cumulativeActionExecutionMs > 0
+                  ? formatDuration(liveProgress.cumulativeActionExecutionMs)
+                  : liveProgress?.actionExecutionDurationMs != null
+                    ? formatDuration(liveProgress.actionExecutionDurationMs)
+                    : '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#7d6554]">Verification</p>
+              <p className="mt-0.5 font-mono tabular-nums font-medium text-[#261a13]">
+                {liveProgress && liveProgress.cumulativeVerificationMs > 0
+                  ? formatDuration(liveProgress.cumulativeVerificationMs)
+                  : liveProgress?.verificationDurationMs != null
+                    ? formatDuration(liveProgress.verificationDurationMs)
+                    : '—'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[#7d6554]">Total Elapsed</p>
+              <p className="mt-0.5 font-mono tabular-nums font-semibold text-[#261a13]">
+                {formatDuration(liveElapsedMs)}
+              </p>
+            </div>
+          </div>
+
+          {(liveProgress?.lastPhaseMessage && isRunning) || (liveProgress && ((liveProgress.dnsCacheHits ?? 0) > 0 || (liveProgress.blockedSubresourcesCount ?? 0) > 0 || (liveProgress.jsErrorsCount ?? 0) > 0 || (liveProgress.staleElementRetries ?? 0) > 0)) ? (
+            <p className="text-[11px] text-[#6f5646] flex flex-wrap gap-x-4 gap-y-0.5">
+              {liveProgress?.lastPhaseMessage && isRunning && <span>{liveProgress.lastPhaseMessage}</span>}
+              {liveProgress && (liveProgress.dnsCacheHits ?? 0) > 0 && (
+                <span className="font-mono tabular-nums">
+                  DNS: {liveProgress.dnsLookupsPerformed ?? 0} lookup(s), {liveProgress.dnsCacheHits} cached
+                </span>
+              )}
+              {liveProgress && (liveProgress.blockedSubresourcesCount ?? 0) > 0 && (
+                <span className="font-mono tabular-nums">
+                  Telemetry skipped: {liveProgress.blockedSubresourcesCount}
+                </span>
+              )}
+              {liveProgress && (liveProgress.staleElementRetries ?? 0) > 0 && (
+                <span className="font-mono tabular-nums">
+                  Stale retries: {liveProgress.staleElementRetries}
+                </span>
+              )}
+              {liveProgress && (liveProgress.jsErrorsCount ?? 0) > 0 && (
+                <span className="font-mono tabular-nums text-[#8c6a43]">
+                  JS errors: {liveProgress.jsErrorsCount}
+                </span>
+              )}
+            </p>
+          ) : null}
+        </section>
+      )}
 
       {/* Prominent Action Outcome — direct plain-language answer & what the persona did */}
       {!isRunning && (
@@ -285,7 +472,11 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
         </div>
         <div>
           <p className="text-[#7d6554]">Persona Instructions Sent</p>
-          <p className="mt-0.5 font-medium text-[#261a13]">{meta.personaInstructionsSentLabel}</p>
+          <p className="mt-0.5 font-medium text-[#261a13]">
+            {isRunning && experiment.condition !== 'E1' && meta.geminiActions === 0
+              ? 'Pending first Gemini call'
+              : meta.personaInstructionsSentLabel}
+          </p>
         </div>
         <div>
           <p className="text-[#7d6554]">Persona Behavior Verified</p>
@@ -375,7 +566,7 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
               {isRunning
                 ? `${experiment.metrics.totalActions} / ${experiment.maxSteps + 1} max steps`
                 : `${experiment.metrics.totalActions} actions (max ${experiment.maxSteps + 1})`}{' '}
-              · {formatDuration(experiment.metrics.executionTimeMs)}
+              · {formatDuration(liveElapsedMs)}
             </span>
           </div>
           {latestScreenshot ? (
@@ -434,7 +625,7 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
               <div>
                 <dt className="text-[#7d6554]">Duration</dt>
                 <dd className="text-base font-semibold tabular-nums text-[#261a13]">
-                  {formatDuration(experiment.metrics.executionTimeMs)}
+                  {formatDuration(liveElapsedMs)}
                 </dd>
               </div>
             </dl>

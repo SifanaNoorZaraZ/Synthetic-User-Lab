@@ -194,7 +194,77 @@ export function isDemoShopSmartUrl(rawUrl: string): boolean {
   );
 }
 
-export async function validatePublicUrl(rawUrl: string, options?: { skipDns?: boolean }): Promise<UrlValidationResult> {
+const DNS_CACHE_TTL_MS = 60_000;
+const DNS_CACHE_MAX_ENTRIES = 512;
+
+interface CachedDnsEntry {
+  ips: string[];
+  expiresAt: number;
+}
+
+const validDnsCache = new Map<string, CachedDnsEntry>();
+const inFlightDnsLookups = new Map<string, Promise<string[]>>();
+
+let dnsLookupStats = {
+  lookups: 0,
+  cacheHits: 0,
+};
+
+export function getDnsValidationStats(): { lookups: number; cacheHits: number } {
+  return { ...dnsLookupStats };
+}
+
+export function clearDnsValidationCacheForTesting(): void {
+  validDnsCache.clear();
+  inFlightDnsLookups.clear();
+  dnsLookupStats = { lookups: 0, cacheHits: 0 };
+}
+
+function cacheValidDns(hostname: string, ips: string[]): void {
+  if (validDnsCache.size >= DNS_CACHE_MAX_ENTRIES) {
+    const oldestKey = validDnsCache.keys().next().value;
+    if (oldestKey) validDnsCache.delete(oldestKey);
+  }
+  validDnsCache.set(hostname, {
+    ips,
+    expiresAt: Date.now() + DNS_CACHE_TTL_MS,
+  });
+}
+
+async function resolveHostnameIps(hostname: string, bypassCache = false): Promise<string[]> {
+  if (!bypassCache) {
+    const cached = validDnsCache.get(hostname);
+    if (cached && cached.expiresAt > Date.now()) {
+      dnsLookupStats.cacheHits += 1;
+      return cached.ips;
+    }
+    if (cached) {
+      validDnsCache.delete(hostname);
+    }
+  }
+
+  const existing = inFlightDnsLookups.get(hostname);
+  if (existing) {
+    dnsLookupStats.cacheHits += 1;
+    return existing;
+  }
+
+  dnsLookupStats.lookups += 1;
+  const promise = dns
+    .lookup(hostname, { all: true, verbatim: true })
+    .then((records) => records.map((r) => r.address))
+    .finally(() => {
+      inFlightDnsLookups.delete(hostname);
+    });
+
+  inFlightDnsLookups.set(hostname, promise);
+  return promise;
+}
+
+export async function validatePublicUrl(
+  rawUrl: string,
+  options?: { skipDns?: boolean; bypassDnsCache?: boolean },
+): Promise<UrlValidationResult> {
   if (!rawUrl || typeof rawUrl !== 'string') {
     return { valid: false, error: 'Website URL is required.' };
   }
@@ -271,19 +341,21 @@ export async function validatePublicUrl(rawUrl: string, options?: { skipDns?: bo
   }
 
   try {
-    const records = await dns.lookup(hostname, { all: true, verbatim: true });
-    if (!records.length) {
+    const ips = await resolveHostnameIps(hostname, Boolean(options?.bypassDnsCache));
+    if (!ips.length) {
       return { valid: false, error: `Could not resolve hostname "${hostname}".` };
     }
-    const ips = records.map((r) => r.address);
     for (const ip of ips) {
       if (isPrivateOrReservedIp(ip)) {
+        // Never cache private/restricted DNS answers
+        validDnsCache.delete(hostname);
         return {
           valid: false,
           error: `Hostname "${hostname}" resolves to a private or restricted IP address (${ip}) and is blocked.`,
         };
       }
     }
+    cacheValidDns(hostname, ips);
     return {
       valid: true,
       normalizedUrl: parsed.toString(),

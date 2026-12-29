@@ -158,6 +158,57 @@ export type TaskIntentKind =
   | 'form_completion'
   | 'general_browsing';
 
+export type ExecutionPhase =
+  | 'launching'
+  | 'navigating'
+  | 'readiness_check'
+  | 'observing'
+  | 'awaiting_gemini'
+  | 'executing_action'
+  | 'evaluating'
+  | 'completed'
+  | 'stopped'
+  | 'failed';
+
+export type PageReadinessStrategy =
+  | 'static'
+  | 'form'
+  | 'commerce'
+  | 'dynamic_spa'
+  | 'blocked'
+  | 'unknown';
+
+export interface LiveExecutionProgress {
+  currentStep: number;
+  currentPhase: ExecutionPhase;
+  currentAction: string | null;
+  phaseStartedAt: string;
+  lastUpdatedAt: string;
+  navigationSucceeded: boolean | null;
+  pageReady: boolean | null;
+  readinessTimedOut: boolean;
+  readinessStrategy?: PageReadinessStrategy;
+  browserLaunchDurationMs: number | null;
+  browserReused?: boolean;
+  navigationDurationMs: number | null;
+  readinessDurationMs: number | null;
+  observationDurationMs: number | null;
+  geminiDurationMs: number | null;
+  actionExecutionDurationMs: number | null;
+  verificationDurationMs: number | null;
+  cumulativeObservationMs: number;
+  cumulativeGeminiMs: number;
+  cumulativeActionExecutionMs: number;
+  cumulativeVerificationMs: number;
+  totalElapsedMs: number;
+  lastPhaseMessage: string | null;
+  blockedSubresourcesCount?: number;
+  dnsLookupsPerformed?: number;
+  dnsCacheHits?: number;
+  jsErrorsCount?: number;
+  staleElementRetries?: number;
+}
+
 export interface ExecutionTrace {
   geminiConfigured: boolean;
   geminiModel: string;
@@ -204,6 +255,7 @@ export interface ExecutionTrace {
   listingLevelEvidence?: string | null;
   productDetailRateLimited?: boolean;
   rateLimitRetryCount?: number;
+  liveProgress?: LiveExecutionProgress | null;
 }
 
 export interface CanonicalExecutionMetadata {

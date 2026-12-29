@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import type { ExperimentCondition, Persona } from './shared/types.ts';
 import {
+  closeSharedBrowserForShutdown,
   getActiveRunCount,
   hasActiveDuplicateRun,
   isPlaywrightAvailable,
@@ -415,7 +416,7 @@ export function createApiApp(): express.Express {
       } catch {
         cleanup();
       }
-    }, 15000);
+    }, 8000);
 
     req.on('close', cleanup);
     res.on('close', cleanup);
@@ -602,11 +603,14 @@ async function startServer() {
   });
 
   const gracefulShutdown = () => {
-    server.close(() => {
-      closeDb();
-      process.exit(0);
+    void closeSharedBrowserForShutdown().finally(() => {
+      server.close(() => {
+        closeDb();
+        process.exit(0);
+      });
     });
     setTimeout(() => {
+      void closeSharedBrowserForShutdown();
       closeDb();
       process.exit(0);
     }, 3000).unref();

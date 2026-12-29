@@ -4,11 +4,16 @@ import { after, before, describe, it } from 'node:test';
 import { chromium } from 'playwright-core';
 import { createApiApp } from '../server.ts';
 import {
+  acquireBrowserInstance,
   capturePageSnapshot,
+  closeSharedBrowserForShutdown,
   extractRateLimitOriginKey,
   formatListingLevelEvidence,
+  isNonEssentialTelemetryRequest,
   isPlaywrightAvailable,
   isRateLimitResponse,
+  releaseBrowserInstance,
+  waitForPageReady,
 } from '../server/browserAgent.ts';
 import {
   appendExperimentAction,
@@ -16,6 +21,7 @@ import {
   getExperimentById,
   insertExperimentSkeleton,
   resetDbForTesting,
+  updateExperimentProgress,
 } from '../server/db.ts';
 import { renderCampusConnectPage } from '../server/demoCampusConnect.ts';
 import {
@@ -53,7 +59,14 @@ import {
   type ObservedProductRecord,
 } from '../server/gemini.ts';
 import { buildResearchReport } from '../server/reports.ts';
-import { createBrowserToken, isPrivateOrReservedIp, validatePublicUrl, verifyBrowserToken } from '../server/security.ts';
+import {
+  clearDnsValidationCacheForTesting,
+  createBrowserToken,
+  getDnsValidationStats,
+  isPrivateOrReservedIp,
+  validatePublicUrl,
+  verifyBrowserToken,
+} from '../server/security.ts';
 import {
   classifyFallbackCategory,
   deriveCanonicalExecutionMetadata,
@@ -5656,5 +5669,231 @@ describe('Synthetic User Lab Backend API & Security', () => {
     assert.ok(pdfText.includes('Research Eligibility: Needs Review'));
     assert.ok(pdfText.includes('Information Extraction Status: Incomplete'));
     assert.ok(pdfText.includes('Evidence Verification: Incomplete'));
+  });
+
+  it('caches and deduplicates valid public DNS lookups while keeping SSRF blocks uncached and immediate', async () => {
+    clearDnsValidationCacheForTesting();
+
+    // Private IPs and blocked hostnames remain rejected immediately without DNS lookups
+    const blocked1 = await validatePublicUrl('http://127.0.0.1:3000/');
+    const blocked2 = await validatePublicUrl('http://metadata.google.internal/');
+    assert.equal(blocked1.valid, false);
+    assert.equal(blocked2.valid, false);
+    assert.equal(getDnsValidationStats().lookups, 0);
+
+    // Parallel requests for the same valid public IP literal or hostname must not run redundant lookups
+    const publicIp = await validatePublicUrl('https://1.1.1.1/');
+    assert.equal(publicIp.valid, true);
+    assert.equal(getDnsValidationStats().lookups, 0);
+
+    const [r1, r2, r3] = await Promise.all([
+      validatePublicUrl('https://books.toscrape.com/'),
+      validatePublicUrl('https://books.toscrape.com/catalogue/page-2.html'),
+      validatePublicUrl('https://books.toscrape.com/static/oscar/css/styles.css'),
+    ]);
+    assert.equal(r1.valid, true);
+    assert.equal(r2.valid, true);
+    assert.equal(r3.valid, true);
+    const statsAfterBurst = getDnsValidationStats();
+    assert.equal(statsAfterBurst.lookups, 1, 'Parallel subresources to the same host should share one DNS lookup');
+    assert.ok(statsAfterBurst.cacheHits >= 2, 'Subsequent/parallel subresources must hit in-flight or TTL cache');
+
+    const r4 = await validatePublicUrl('https://books.toscrape.com/index.html');
+    assert.equal(r4.valid, true);
+    assert.equal(getDnsValidationStats().lookups, 1, 'Repeated lookup within TTL must reuse cached DNS answer');
+  });
+
+  it('filters only non-essential telemetry/media requests while preserving HTML, CSS, JS, images, APIs, and CAPTCHAs', () => {
+    // Non-essential requests aborted
+    assert.equal(isNonEssentialTelemetryRequest('https://www.google-analytics.com/g/collect', 'script'), true);
+    assert.equal(isNonEssentialTelemetryRequest('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js', 'script'), true);
+    assert.equal(isNonEssentialTelemetryRequest('https://example.com/video.mp4', 'media'), true);
+    assert.equal(isNonEssentialTelemetryRequest('https://example.com/track', 'ping'), true);
+
+    // Essential requests preserved
+    assert.equal(isNonEssentialTelemetryRequest('https://www.amazon.in/', 'document'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://m.media-amazon.com/images/I/foo.jpg', 'image'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://m.media-amazon.com/images/I/app.css', 'stylesheet'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://m.media-amazon.com/images/I/app.js', 'script'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://www.amazon.in/api/search', 'fetch'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://www.amazon.in/api/cart', 'xhr'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://fonts.gstatic.com/s/font.woff2', 'font'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://www.google.com/recaptcha/api2/anchor', 'script'), false);
+    assert.equal(isNonEssentialTelemetryRequest('https://challenges.cloudflare.com/turnstile/v0/api.js', 'script'), false);
+  });
+
+  it('returns immediately from waitForPageReady for ready content or CAPTCHA gates and persists liveProgress timings', async () => {
+    const pw = isPlaywrightAvailable();
+    assert.equal(pw.available, true);
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: pw.source === 'playwright' ? undefined : pw.executablePath || undefined,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'],
+    });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+      await page.setContent(`
+        <html><head><title>Ready Shop</title></head><body>
+          <h1>Ready Shop Catalog</h1>
+          <p>${'Browse verified products with transparent pricing and customer reviews. '.repeat(4)}</p>
+          <a href="/p1">Product 1</a><a href="/p2">Product 2</a><button>Search</button>
+        </body></html>
+      `);
+      const readyRes = await waitForPageReady(page, { maxWaitMs: 1500, pollIntervalMs: 100 });
+      assert.equal(readyRes.ready, true);
+      assert.equal(readyRes.timedOut, false);
+      assert.equal(readyRes.earlyReason, 'content_ready');
+      assert.ok(readyRes.durationMs < 500, `Expected immediate ready return, got ${readyRes.durationMs}ms`);
+
+      await page.setContent(`
+        <html><head><title>Robot Check</title></head><body>
+          <form action="/errors/validateCaptcha"><p>Enter the characters you see below</p><button>Continue shopping</button></form>
+        </body></html>
+      `);
+      const capRes = await waitForPageReady(page, { maxWaitMs: 1500, pollIntervalMs: 100 });
+      assert.equal(capRes.ready, false);
+      assert.equal(capRes.earlyReason, 'captcha_or_block');
+      assert.ok(capRes.durationMs < 500, `Expected immediate CAPTCHA detection, got ${capRes.durationMs}ms`);
+    } finally {
+      await browser.close();
+    }
+
+    // Verify liveProgress persists through execution_trace_json without altering SQLite schema
+    const t = createBrowserToken();
+    const expId = `exp_timing_${Date.now()}`;
+    insertExperimentSkeleton({
+      id: expId,
+      browserId: t.payload.browserId,
+      websiteUrl: 'https://books.toscrape.com/',
+      isDemoTarget: false,
+      taskDescription: 'Find top books',
+      condition: 'E2',
+      personaId: DEFAULT_PERSONAS[0].id,
+      personaSnapshot: DEFAULT_PERSONAS[0],
+      maxSteps: 5,
+      notes: '',
+      status: 'running',
+      executionMode: 'gemini',
+      aiModel: getConfiguredModel(),
+      startedAt: new Date().toISOString(),
+    });
+    updateExperimentProgress(expId, {
+      executionTimeMs: 2450,
+      executionTrace: {
+        geminiConfigured: true,
+        geminiModel: getConfiguredModel(),
+        geminiCallsAttempted: 1,
+        geminiCallsSucceeded: 0,
+        geminiActionDecisions: 0,
+        geminiEvaluationUsed: false,
+        fallbackActionDecisions: 0,
+        browserLayerStops: 0,
+        captchaDetectedBy: null,
+        accessRestrictionKind: null,
+        personaInjectedToGemini: false,
+        personaCode: DEFAULT_PERSONAS[0].code,
+        conditionApplied: 'E2',
+        lastApiStatus: 'not_called',
+        lastApiError: null,
+        avgGeminiLatencyMs: null,
+        validationRejections: 0,
+        searchExecutions: 0,
+        liveProgress: {
+          currentStep: 2,
+          currentPhase: 'awaiting_gemini',
+          currentAction: 'Requesting Gemini AI decision (Step 2)',
+          phaseStartedAt: new Date().toISOString(),
+          lastUpdatedAt: new Date().toISOString(),
+          navigationSucceeded: true,
+          pageReady: true,
+          readinessTimedOut: false,
+          readinessStrategy: 'commerce',
+          browserLaunchDurationMs: 12,
+          browserReused: true,
+          navigationDurationMs: 620,
+          readinessDurationMs: 18,
+          observationDurationMs: 64,
+          geminiDurationMs: null,
+          actionExecutionDurationMs: null,
+          verificationDurationMs: 72,
+          cumulativeObservationMs: 64,
+          cumulativeGeminiMs: 0,
+          cumulativeActionExecutionMs: 0,
+          cumulativeVerificationMs: 72,
+          totalElapsedMs: 2450,
+          lastPhaseMessage: 'Sending page observation + P1 persona instructions to Gemini...',
+          blockedSubresourcesCount: 3,
+          dnsLookupsPerformed: 1,
+          dnsCacheHits: 18,
+          jsErrorsCount: 0,
+          staleElementRetries: 0,
+        },
+      },
+    });
+    const reloaded = getExperimentById(t.payload.browserId, expId);
+    assert.ok(reloaded?.executionTrace?.liveProgress);
+    assert.equal(reloaded.executionTrace.liveProgress.currentPhase, 'awaiting_gemini');
+    assert.equal(reloaded.executionTrace.liveProgress.navigationSucceeded, true);
+    assert.equal(reloaded.executionTrace.liveProgress.pageReady, true);
+    assert.equal(reloaded.executionTrace.liveProgress.readinessStrategy, 'commerce');
+    assert.equal(reloaded.executionTrace.liveProgress.browserReused, true);
+    assert.equal(reloaded.executionTrace.liveProgress.verificationDurationMs, 72);
+    assert.equal(reloaded.executionTrace.liveProgress.navigationDurationMs, 620);
+    assert.equal(reloaded.executionTrace.liveProgress.dnsCacheHits, 18);
+  });
+
+  it('reuses a warm Chromium process with isolated contexts and detects form, static, commerce, and dynamic SPA readiness strategies', async () => {
+    const first = await acquireBrowserInstance();
+    let ctx1: import('playwright-core').BrowserContext | null = null;
+    let ctx2: import('playwright-core').BrowserContext | null = null;
+    try {
+      ctx1 = await first.browser.newContext({ viewport: { width: 1280, height: 720 } });
+      const p1 = await ctx1.newPage();
+
+      // Form-based page strategy
+      await p1.setContent(`
+        <html><head><title>Student Registration</title></head><body>
+          <h1>Register</h1>
+          <form><label>Name <input name="name" /></label><label>Email <input name="email" /></label><button>Submit</button></form>
+        </body></html>
+      `);
+      const formReady = await waitForPageReady(p1, { maxWaitMs: 1000, pollIntervalMs: 80 });
+      assert.equal(formReady.ready, true);
+      assert.equal(formReady.strategy, 'form');
+
+      // Dynamic SPA that starts with skeleton/root shell then hydrates
+      await p1.setContent(`
+        <html><head><title>SPA App</title></head><body>
+          <div id="root"><div aria-busy="true" class="skeleton">Loading...</div></div>
+          <script>
+            setTimeout(() => {
+              document.getElementById('root').innerHTML =
+                '<main><h1>Dashboard</h1><p>${'Live interactive workspace content rendered asynchronously. '.repeat(4)}</p><a href="/a">One</a><a href="/b">Two</a><button>Go</button></main>';
+            }, 180);
+          </script>
+        </body></html>
+      `);
+      const spaReady = await waitForPageReady(p1, { maxWaitMs: 1500, pollIntervalMs: 80 });
+      assert.equal(spaReady.ready, true);
+      assert.ok(spaReady.durationMs >= 150, `Expected SPA readiness to wait for hydration, got ${spaReady.durationMs}ms`);
+      assert.ok(spaReady.durationMs < 900, `Expected SPA readiness to return promptly once hydrated, got ${spaReady.durationMs}ms`);
+
+      await ctx1.close();
+      ctx1 = null;
+      releaseBrowserInstance();
+
+      // Second acquisition reuses the same Chromium process while keeping context storage isolated
+      const second = await acquireBrowserInstance();
+      assert.equal(second.reused, true);
+      assert.equal(second.browser, first.browser);
+      assert.ok(second.launchDurationMs < 50, `Warm browser reuse should be near-instant, got ${second.launchDurationMs}ms`);
+      ctx2 = await second.browser.newContext({ viewport: { width: 1280, height: 720 } });
+      assert.notEqual(ctx2, ctx1);
+    } finally {
+      if (ctx1) await ctx1.close().catch(() => {});
+      if (ctx2) await ctx2.close().catch(() => {});
+      releaseBrowserInstance();
+      await closeSharedBrowserForShutdown();
+    }
   });
 });

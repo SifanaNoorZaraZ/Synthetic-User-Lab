@@ -536,6 +536,7 @@ export function updateExperimentProgress(
     actionSuccessRate?: number;
     executionTimeMs?: number;
     finalScreenshotRef?: string | null;
+    executionTrace?: ExecutionTrace | null;
   },
 ): void {
   const db = getDb();
@@ -580,6 +581,10 @@ export function updateExperimentProgress(
   if (updates.finalScreenshotRef !== undefined) {
     fields.push('final_screenshot_ref = ?');
     values.push(updates.finalScreenshotRef);
+  }
+  if (updates.executionTrace !== undefined) {
+    fields.push('execution_trace_json = ?');
+    values.push(updates.executionTrace ? JSON.stringify(updates.executionTrace) : null);
   }
   if (!fields.length) return;
   values.push(experimentId);
