@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import {
   type AccessRestrictionInfo,
@@ -141,22 +142,111 @@ export function hasActiveDuplicateRun(params: {
   return false;
 }
 
-export function isPlaywrightAvailable(): { available: boolean; executablePath: string | null } {
-  const candidates = [
-    process.env.PLAYWRIGHT_EXECUTABLE_PATH?.trim(),
-    '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
-    '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
+export interface PlaywrightAvailability {
+  available: boolean;
+  executablePath: string | null;
+  source: 'env' | 'playwright' | 'browsers-path' | 'system' | null;
+}
+
+export function getBrowserLaunchArgs(): string[] {
+  return [
+    '--no-sandbox',
+    '--disable-setuid-sandbox',
+    '--disable-dev-shm-usage',
+    '--disable-gpu',
+    '--disable-gpu-sandbox',
+    '--no-zygote',
+    '--disable-background-networking',
+    '--disable-default-apps',
+    '--disable-extensions',
+    '--disable-sync',
+    '--disable-breakpad',
+    '--disable-component-update',
+    '--no-first-run',
+    '--mute-audio',
+  ];
+}
+
+function findExecutableInBrowsersPath(browsersPath: string): string | null {
+  try {
+    if (!fs.existsSync(browsersPath)) return null;
+
+    // Prefer direct symlinks or newest revision directories matching Playwright layout
+    const directCandidates = [
+      path.join(browsersPath, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+      path.join(browsersPath, 'chrome-linux64', 'chrome'),
+      path.join(browsersPath, 'chrome-linux', 'chrome'),
+    ];
+    for (const candidate of directCandidates) {
+      if (fs.existsSync(candidate)) return candidate;
+    }
+
+    const entries = fs.readdirSync(browsersPath, { withFileTypes: true });
+    const revDirs = entries
+      .filter((entry) => entry.isDirectory() && /^(chromium|chromium_headless_shell)-\d+/.test(entry.name))
+      .map((entry) => {
+        const match = entry.name.match(/-(\d+)$/);
+        return { name: entry.name, rev: match ? Number(match[1]) : 0 };
+      })
+      .sort((a, b) => b.rev - a.rev);
+
+    for (const { name } of revDirs) {
+      const dir = path.join(browsersPath, name);
+      const subCandidates = [
+        path.join(dir, 'chrome-headless-shell-linux64', 'chrome-headless-shell'),
+        path.join(dir, 'chrome-linux64', 'chrome'),
+        path.join(dir, 'chrome-linux', 'chrome'),
+        path.join(dir, 'chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+      ];
+      for (const candidate of subCandidates) {
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  } catch {
+    // Ignore unreadable directories and continue to remaining fallbacks
+  }
+  return null;
+}
+
+export function isPlaywrightAvailable(): PlaywrightAvailability {
+  // 1. Explicit operator override
+  const envOverride = process.env.PLAYWRIGHT_EXECUTABLE_PATH?.trim();
+  if (envOverride && fs.existsSync(envOverride)) {
+    return { available: true, executablePath: envOverride, source: 'env' };
+  }
+
+  // 2. Canonical version-matched Playwright resolution (respects PLAYWRIGHT_BROWSERS_PATH)
+  try {
+    const pwExec = chromium.executablePath();
+    if (pwExec && fs.existsSync(pwExec)) {
+      return { available: true, executablePath: pwExec, source: 'playwright' };
+    }
+  } catch {
+    // Fall through to PLAYWRIGHT_BROWSERS_PATH scan & system paths
+  }
+
+  // 3. Dynamic scan inside PLAYWRIGHT_BROWSERS_PATH (handles headless-shell-only installs and any revision)
+  const browsersPath = process.env.PLAYWRIGHT_BROWSERS_PATH?.trim();
+  if (browsersPath && browsersPath !== '0') {
+    const found = findExecutableInBrowsersPath(browsersPath);
+    if (found) {
+      return { available: true, executablePath: found, source: 'browsers-path' };
+    }
+  }
+
+  // 4. Standard Linux system browser binaries
+  const systemCandidates = [
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
     '/usr/bin/google-chrome',
-  ].filter((x): x is string => Boolean(x));
-
-  for (const p of candidates) {
+  ];
+  for (const p of systemCandidates) {
     if (fs.existsSync(p)) {
-      return { available: true, executablePath: p };
+      return { available: true, executablePath: p, source: 'system' };
     }
   }
-  return { available: false, executablePath: null };
+
+  return { available: false, executablePath: null, source: null };
 }
 
 export function subscribeToExperiment(experimentId: string, listener: StreamListener): () => void {
@@ -195,19 +285,16 @@ function emitEvent(experimentId: string, type: LiveStreamEvent['type'], payload:
 
 async function launchIsolatedBrowser(): Promise<Browser> {
   const info = isPlaywrightAvailable();
+  if (!info.available) {
+    throw new Error(
+      'Headless Chromium browser executable is not available in this environment. Please verify Playwright installation.',
+    );
+  }
   return chromium.launch({
     headless: true,
-    executablePath: info.executablePath || undefined,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--disable-background-networking',
-      '--disable-default-apps',
-      '--disable-extensions',
-      '--disable-sync',
-    ],
+    // Let Playwright pick its matched headless shell when resolved directly from Playwright's cache
+    executablePath: info.source === 'playwright' ? undefined : info.executablePath || undefined,
+    args: getBrowserLaunchArgs(),
   });
 }
 

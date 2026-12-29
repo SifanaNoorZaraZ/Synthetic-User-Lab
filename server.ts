@@ -592,7 +592,13 @@ async function startServer() {
   }
 
   const server = app.listen(port, '0.0.0.0', () => {
+    const pw = isPlaywrightAvailable();
     console.log(`Synthetic User Lab server listening on http://localhost:${port}`);
+    console.log(
+      pw.available
+        ? `[startup] Playwright Chromium ready (source=${pw.source}).`
+        : '[startup] WARNING: Playwright Chromium executable not found. Run "npm run playwright:install:deps" or verify PLAYWRIGHT_BROWSERS_PATH.',
+    );
   });
 
   const gracefulShutdown = () => {

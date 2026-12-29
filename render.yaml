@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: synthetic-user-lab
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PLAYWRIGHT_BROWSERS_PATH
+        value: /opt/playwright
+      - key: DATABASE_PATH
+        value: /app/data/synthetic_user_lab.db
+      - key: MAX_CONCURRENT_SESSIONS
+        value: "1"
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: BROWSER_TOKEN_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
