@@ -642,13 +642,278 @@ export function releaseBrowserInstance(): void {
   }
 }
 
+export interface ElementInteractability {
+  attached: boolean;
+  visible: boolean;
+  enabled: boolean;
+  editable: boolean;
+  isContentEditable: boolean;
+  tag: string;
+  coveredBy: string | null;
+  reason: string | null;
+}
+
+function escapeCssAttr(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+export function buildSemanticFallbackSelectors(meta?: InteractiveElementInfo | null): string[] {
+  if (!meta) return [];
+  const selectors: string[] = [];
+  const tag = meta.tag?.toLowerCase() || '';
+  if (meta.id && /^[A-Za-z0-9_.:-]+$/.test(meta.id)) {
+    selectors.push(`#${escapeCssAttr(meta.id)}`);
+  }
+  if (meta.name && tag) {
+    selectors.push(`${tag}[name="${escapeCssAttr(meta.name)}"]`);
+  }
+  if (meta.placeholder && tag) {
+    selectors.push(`${tag}[placeholder="${escapeCssAttr(meta.placeholder)}"]`);
+  }
+  if (meta.ariaLabel && tag) {
+    selectors.push(`${tag}[aria-label="${escapeCssAttr(meta.ariaLabel)}"]`);
+  }
+  if (meta.role === 'searchbox' || meta.type === 'search') {
+    selectors.push('input[type="search"], [role="searchbox"]');
+  }
+  if (meta.isSearchControl && (tag === 'input' || meta.role === 'combobox')) {
+    selectors.push('form[role="search"] input:not([type="hidden"]), input[type="search"], [role="searchbox"]');
+  }
+  return Array.from(new Set(selectors));
+}
+
+export async function inspectElementInteractability(locator: ReturnType<Page['locator']>): Promise<ElementInteractability> {
+  const count = await locator.count().catch(() => 0);
+  if (count === 0) {
+    return {
+      attached: false,
+      visible: false,
+      enabled: false,
+      editable: false,
+      isContentEditable: false,
+      tag: '',
+      coveredBy: null,
+      reason: 'Element is detached or no longer present in the DOM.',
+    };
+  }
+  try {
+    return await locator.first().evaluate((node) => {
+      const el = node as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      const inputEl = el as HTMLInputElement;
+      const style = window.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const visible =
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        Number(style.opacity) !== 0 &&
+        !el.hidden &&
+        rect.width > 0 &&
+        rect.height > 0;
+      const isDisabled =
+        Boolean((el as HTMLButtonElement).disabled) ||
+        el.getAttribute('aria-disabled') === 'true' ||
+        Boolean(el.closest('fieldset[disabled]'));
+      const isReadOnly =
+        Boolean(inputEl.readOnly) ||
+        el.getAttribute('aria-readonly') === 'true';
+      const isContentEditable = Boolean(el.isContentEditable || el.getAttribute('contenteditable') === 'true');
+      const isTextControl =
+        isContentEditable ||
+        tag === 'textarea' ||
+        (tag === 'input' &&
+          !['hidden', 'submit', 'button', 'reset', 'checkbox', 'radio', 'file', 'image'].includes(
+            (inputEl.type || 'text').toLowerCase(),
+          ));
+      const enabled = !isDisabled;
+      const editable = enabled && !isReadOnly && isTextControl;
+
+      let coveredBy: string | null = null;
+      if (visible && rect.top >= 0 && rect.left >= 0 && rect.bottom <= window.innerHeight && rect.right <= window.innerWidth) {
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const topEl = document.elementFromPoint(cx, cy) as HTMLElement | null;
+        if (topEl && topEl !== el && !el.contains(topEl) && !topEl.contains(el)) {
+          const idPart = topEl.id ? `#${topEl.id}` : '';
+          const rolePart = topEl.getAttribute('role') ? `[role=${topEl.getAttribute('role')}]` : '';
+          coveredBy = `${topEl.tagName.toLowerCase()}${idPart}${rolePart}`.slice(0, 60);
+        }
+      }
+
+      let reason: string | null = null;
+      if (!visible) reason = 'Element is hidden or has zero rendered dimensions.';
+      else if (!enabled) reason = 'Element is disabled (disabled or aria-disabled="true").';
+      else if (isReadOnly && isTextControl) reason = 'Element is read-only and cannot be edited.';
+      else if (coveredBy) reason = `Element is obscured by overlapping "${coveredBy}".`;
+
+      return { attached: true, visible, enabled, editable, isContentEditable, tag, coveredBy, reason };
+    });
+  } catch {
+    return {
+      attached: false,
+      visible: false,
+      enabled: false,
+      editable: false,
+      isContentEditable: false,
+      tag: '',
+      coveredBy: null,
+      reason: 'Element became detached during interactability inspection.',
+    };
+  }
+}
+
+export async function resolveActionLocator(
+  page: Page,
+  refId: string,
+  meta?: InteractiveElementInfo | null,
+): Promise<{
+  locator: ReturnType<Page['locator']>;
+  usedFallbackSelector: string | null;
+  state: ElementInteractability;
+}> {
+  const primary = page.locator(`[data-sul-id="${refId}"]`).first();
+  const primaryState = await inspectElementInteractability(primary);
+  if (primaryState.attached && primaryState.visible) {
+    return { locator: primary, usedFallbackSelector: null, state: primaryState };
+  }
+  const fallbacks = buildSemanticFallbackSelectors(meta);
+  for (const sel of fallbacks) {
+    const candidate = page.locator(sel).first();
+    const state = await inspectElementInteractability(candidate);
+    if (state.attached && state.visible) {
+      return { locator: candidate, usedFallbackSelector: sel, state };
+    }
+  }
+  return { locator: primary, usedFallbackSelector: null, state: primaryState };
+}
+
+export async function fillInputReliably(params: {
+  page: Page;
+  refId: string;
+  meta?: InteractiveElementInfo | null;
+  value: string;
+  timeoutMs?: number;
+  onStaleRetry?: () => void;
+}): Promise<{
+  usedLocator: ReturnType<Page['locator']>;
+  method: 'fill' | 'fill_retry' | 'keyboard_insert';
+  usedFallbackSelector: string | null;
+  verifiedValue: string | null;
+}> {
+  const { page, refId, meta, value } = params;
+  const fillTimeout = Math.min(3500, Math.max(800, params.timeoutMs ?? 2500));
+
+  let resolved = await resolveActionLocator(page, refId, meta);
+  if (!resolved.state.attached) {
+    throw new Error(resolved.state.reason || `Element "${refId}" is detached or missing from the page.`);
+  }
+  if (!resolved.state.visible) {
+    throw new Error(resolved.state.reason || `Element "${refId}" is not visible.`);
+  }
+  if (!resolved.state.enabled) {
+    throw new Error(resolved.state.reason || `Element "${refId}" is disabled.`);
+  }
+  if (!resolved.state.editable) {
+    throw new Error(resolved.state.reason || `Element "${refId}" is not editable (tag="${resolved.state.tag}").`);
+  }
+
+  await resolved.locator.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
+
+  // Primary Playwright fill
+  try {
+    await resolved.locator.fill(value, { timeout: fillTimeout });
+    const verifiedValue = resolved.state.isContentEditable
+      ? await resolved.locator.evaluate((el) => (el.textContent || '').trim()).catch(() => null)
+      : await resolved.locator.inputValue({ timeout: 1200 }).catch(() => null);
+    return { usedLocator: resolved.locator, method: 'fill', usedFallbackSelector: resolved.usedFallbackSelector, verifiedValue };
+  } catch (firstErr) {
+    const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    params.onStaleRetry?.();
+
+    // Refresh locator once using semantic attributes in case the DOM re-rendered
+    const refreshed = await resolveActionLocator(page, refId, meta);
+    if (!refreshed.state.attached || !refreshed.state.visible || !refreshed.state.enabled || !refreshed.state.editable) {
+      throw new Error(refreshed.state.reason || `Element "${refId}" became non-interactable: ${firstMsg.slice(0, 180)}`);
+    }
+    resolved = refreshed;
+    await resolved.locator.scrollIntoViewIfNeeded({ timeout: 1200 }).catch(() => {});
+
+    // Retry fill cleanly if DOM refreshed
+    if (/detached|not attached|stale/i.test(firstMsg) || resolved.usedFallbackSelector) {
+      try {
+        await resolved.locator.fill(value, { timeout: Math.min(2200, fillTimeout) });
+        const verifiedValue = resolved.state.isContentEditable
+          ? await resolved.locator.evaluate((el) => (el.textContent || '').trim()).catch(() => null)
+          : await resolved.locator.inputValue({ timeout: 1200 }).catch(() => null);
+        return { usedLocator: resolved.locator, method: 'fill_retry', usedFallbackSelector: resolved.usedFallbackSelector, verifiedValue };
+      } catch {
+        // Fall through to real keyboard entry fallback below
+      }
+    }
+
+    // If element IS attached, visible, enabled, and editable but Playwright fill timed out
+    // (e.g. sticky overlay/animation/stability check), use real focus + keyboard insertText.
+    if (/timeout|intercepts pointer|waiting for element to be stable|not stable/i.test(firstMsg)) {
+      await resolved.locator.evaluate((el) => {
+        (el as HTMLElement).focus();
+      });
+      await page.keyboard.press('ControlOrMeta+a').catch(() => {});
+      await page.keyboard.press('Backspace').catch(() => {});
+      await page.keyboard.insertText(value);
+      const verifiedValue = resolved.state.isContentEditable
+        ? await resolved.locator.evaluate((el) => (el.textContent || '').trim()).catch(() => null)
+        : await resolved.locator.inputValue({ timeout: 1200 }).catch(() => null);
+      if (verifiedValue !== null && (value === '' ? verifiedValue === '' : verifiedValue.length > 0)) {
+        return { usedLocator: resolved.locator, method: 'keyboard_insert', usedFallbackSelector: resolved.usedFallbackSelector, verifiedValue };
+      }
+      throw new Error(
+        resolved.state.coveredBy
+          ? `Input "${refId}" could not receive text because it is obscured by "${resolved.state.coveredBy}".`
+          : `Input "${refId}" timed out during fill and did not accept keyboard text (${firstMsg.slice(0, 140)}).`,
+      );
+    }
+
+    throw new Error(`Input "${refId}" fill failed: ${firstMsg.slice(0, 220)}`);
+  }
+}
+
 export async function capturePageSnapshot(
   page: Page,
   options?: { httpStatus?: number | null },
 ): Promise<PageSnapshot> {
   const httpStatus = options?.httpStatus ?? null;
   const extracted = await page.evaluate((currentHttpStatus: number | null) => {
-    const visibleText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim();
+    // Fast reflow-free visible text extraction (inlined to avoid tsx/esbuild __name wrappers inside browser context)
+    let visibleText = '';
+    if (document.body) {
+      const skippedTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+      const chunks: string[] = [];
+      let total = 0;
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode()) !== null && total < 8000) {
+        const val = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (!val) continue;
+        let hiddenAncestor = false;
+        let cur = node.parentElement;
+        while (cur && cur !== document.body) {
+          if (
+            skippedTags.has(cur.tagName) ||
+            cur.hidden ||
+            cur.getAttribute('aria-hidden') === 'true' ||
+            (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden' || cur.style.opacity === '0'))
+          ) {
+            hiddenAncestor = true;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        if (hiddenAncestor) continue;
+        chunks.push(val);
+        total += val.length + 1;
+      }
+      visibleText = chunks.join(' ').trim().slice(0, 8000);
+    }
     const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
       .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim())
       .filter((t) => t.length > 0 && t.length < 140)
@@ -679,11 +944,25 @@ export async function capturePageSnapshot(
     // Clear previous temporary ids
     document.querySelectorAll('[data-sul-id]').forEach((el) => el.removeAttribute('data-sul-id'));
 
-    const interactiveNodes = Array.from(
+    // Pre-build label[for] lookup once (O(L + N) instead of O(L * N) full-DOM scans)
+    const labelForMap = new Map<string, string>();
+    document.querySelectorAll('label[for]').forEach((lbl) => {
+      const targetId = lbl.getAttribute('for');
+      if (targetId && !labelForMap.has(targetId)) {
+        const txt = (lbl.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt) labelForMap.set(targetId, txt);
+      }
+    });
+
+    // Scan high-value interactive controls before plain links to avoid hundreds of unnecessary style/rect reads
+    const primaryControls = Array.from(
       document.querySelectorAll(
-        'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="searchbox"], [role="combobox"], [role="textbox"]',
+        'input:not([type="hidden"]), select, textarea, button, [role="button"], [role="searchbox"], [role="combobox"], [role="textbox"]',
       ),
     );
+    const linkControls = Array.from(document.querySelectorAll('a[href], [role="link"]'));
+    const interactiveNodes = [...primaryControls, ...linkControls];
+    let visibleLinkCount = 0;
 
     const candidates: Array<{
       el: HTMLElement;
@@ -720,24 +999,19 @@ export async function capturePageSnapshot(
       const inputEl = el as HTMLInputElement;
       if (tag === 'input' && inputEl.type === 'hidden') continue;
       if (el.hidden || el.getAttribute('aria-hidden') === 'true') continue;
+      const isPlainLink = tag === 'a' || el.getAttribute('role') === 'link';
+      if (isPlainLink && visibleLinkCount >= 110) continue;
 
       const style = window.getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 || rect.height === 0) continue;
+      if (isPlainLink) visibleLinkCount += 1;
 
-      let labelText = '';
-      if (inputEl.id) {
-        try {
-          const lbl = document.querySelector(`label[for="${CSS.escape(inputEl.id)}"]`);
-          if (lbl) labelText = (lbl.textContent || '').trim();
-        } catch {
-          // ignore malformed CSS id
-        }
-      }
-      if (!labelText) {
+      let labelText = inputEl.id ? labelForMap.get(inputEl.id) || '' : '';
+      if (!labelText && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
         const wrappingLabel = el.closest('label');
-        if (wrappingLabel) labelText = (wrappingLabel.textContent || '').trim();
+        if (wrappingLabel) labelText = (wrappingLabel.textContent || '').replace(/\s+/g, ' ').trim();
       }
 
       const idAttr = el.id || undefined;
@@ -768,7 +1042,6 @@ export async function capturePageSnapshot(
         ariaLabelAttr ||
         placeholderAttr ||
         titleAttr ||
-        el.innerText ||
         el.textContent ||
         (tag === 'input' ? inputEl.value : '') ||
         ''
@@ -819,12 +1092,20 @@ export async function capturePageSnapshot(
           '[itemtype*="Product"], [data-testid*="product" i], [data-component-type*="result" i], [data-product-id], [data-sku], .product-card, .product-item, .product-base, li.product-base, .product-wrapper, .thumbnail, article[class*="product" i], [data-id]',
         ),
       );
+      const isEditableControl =
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        roleAttr === 'textbox' ||
+        roleAttr === 'searchbox' ||
+        roleAttr === 'combobox' ||
+        Boolean(el.isContentEditable);
       let priority = 1;
       if (isSearchControl && (tag === 'input' || roleAttr === 'searchbox' || roleAttr === 'combobox')) priority = 100;
       else if (isSearchControl && (tag === 'button' || typeAttr === 'submit' || typeAttr === 'image' || roleAttr === 'button')) priority = 95;
       else if (isNewsletterInput) priority = 15;
-      else if ((tag === 'input' || tag === 'textarea' || tag === 'select') && (inModal || inForm)) priority = isRequired ? 90 : 84;
-      else if (tag === 'input' || tag === 'textarea' || tag === 'select') priority = 80;
+      else if (isEditableControl && (inModal || inForm)) priority = isRequired ? 90 : 84;
+      else if (isEditableControl) priority = 80;
       else if ((tag === 'button' || typeAttr === 'submit' || roleAttr === 'button') && (inModal || inForm)) priority = 75;
       else if (tag === 'button' || roleAttr === 'button') priority = 60;
       else if (tag === 'a' && inProductCard && rawText.length > 0 && !/add to (cart|basket|bag)|buy now|wishlist/i.test(rawText)) priority = 58;
@@ -1392,18 +1673,25 @@ export async function capturePageSnapshot(
   return extracted;
 }
 
-async function captureScreenshotDataUrl(page: Page): Promise<string | null> {
+async function captureScreenshotDataUrl(
+  page: Page,
+  options?: { timeoutMs?: number },
+): Promise<{ dataUrl: string | null; timedOut: boolean }> {
+  const timeoutMs = Math.min(3500, Math.max(800, options?.timeoutMs ?? 2500));
   try {
     const buf = await page.screenshot({
       type: 'jpeg',
-      quality: 42,
+      quality: 38,
       fullPage: false,
+      scale: 'css',
       animations: 'disabled',
-      timeout: 4000,
+      caret: 'hide',
+      timeout: timeoutMs,
     });
-    return `data:image/jpeg;base64,${buf.toString('base64')}`;
-  } catch {
-    return null;
+    return { dataUrl: `data:image/jpeg;base64,${buf.toString('base64')}`, timedOut: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { dataUrl: null, timedOut: /timeout|timed out/i.test(msg) };
   }
 }
 
@@ -1716,6 +2004,8 @@ async function executeExperimentLoop(
     });
   };
 
+  let consecutiveScreenshotTimeouts = 0;
+
   const getOrCaptureScreenshot = async (targetPage: Page, urlKey: string, scrollY: number): Promise<string | null> => {
     if (
       lastFreshScreenshot &&
@@ -1726,9 +2016,13 @@ async function executeExperimentLoop(
       return lastFreshScreenshot.dataUrl;
     }
     const shotStart = Date.now();
-    const dataUrl = await captureScreenshotDataUrl(targetPage);
+    const res = await captureScreenshotDataUrl(targetPage, {
+      timeoutMs: consecutiveScreenshotTimeouts >= 2 ? 1500 : 2500,
+    });
     const shotMs = Date.now() - shotStart;
-    lastFreshScreenshot = { url: urlKey, scrollY, dataUrl };
+    if (res.timedOut) consecutiveScreenshotTimeouts += 1;
+    else if (res.dataUrl) consecutiveScreenshotTimeouts = 0;
+    lastFreshScreenshot = { url: urlKey, scrollY, dataUrl: res.dataUrl };
     syncLiveProgress(
       {
         screenshotCaptureDurationMs: shotMs,
@@ -1736,7 +2030,7 @@ async function executeExperimentLoop(
       },
       { persist: false, emit: false },
     );
-    return dataUrl;
+    return res.dataUrl;
   };
 
   try {
@@ -1931,24 +2225,21 @@ async function executeExperimentLoop(
         pollIntervalMs: 100,
       });
 
-      const initialShotStart = Date.now();
-      let initialShotMs = 0;
-      let initialObsMs = 0;
-      const [shot, initialSnap] = await Promise.all([
-        captureScreenshotDataUrl(page).then((s) => {
-          initialShotMs = Date.now() - initialShotStart;
-          return s;
-        }),
-        capturePageSnapshot(page, { httpStatus: lastHttpStatus })
-          .catch(() => null)
-          .then((snap) => {
-            initialObsMs = Date.now() - initialShotStart;
-            return snap;
-          }),
-      ]);
+      // Capture DOM observation FIRST, then screenshot sequentially so Chromium's compositor
+      // never contends with DOM layout reads and timing metrics stay strictly non-overlapping.
+      const initialObsStart = Date.now();
+      const initialSnap = await capturePageSnapshot(page, { httpStatus: lastHttpStatus }).catch(() => null);
+      const initialObsMs = Date.now() - initialObsStart;
       if (initialSnap) {
         cachedNextSnapshot = initialSnap;
       }
+
+      const initialShotStart = Date.now();
+      const initialShotRes = await captureScreenshotDataUrl(page, { timeoutMs: 2500 });
+      const initialShotMs = Date.now() - initialShotStart;
+      if (initialShotRes.timedOut) consecutiveScreenshotTimeouts += 1;
+      else if (initialShotRes.dataUrl) consecutiveScreenshotTimeouts = 0;
+      const shot = initialShotRes.dataUrl;
 
       const pageTitle = initialSnap?.title || (await page.title().catch(() => ''));
       const displayNavUrl = input.isDemoTarget ? demoDisplayOrigin : page.url();
@@ -2822,8 +3113,15 @@ async function executeExperimentLoop(
             clickedMeta?.type === 'checkbox' || clickedMeta?.type === 'radio';
 
           const locStart = Date.now();
-          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
-          await locator.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
+          const resolvedClick = await resolveActionLocator(page, decision.targetRefId, clickedMeta);
+          if (!resolvedClick.state.attached || !resolvedClick.state.visible || !resolvedClick.state.enabled) {
+            throw new Error(
+              resolvedClick.state.reason ||
+                `Target control "${execTargetDesc.slice(0, 60)}" is not clickable.`,
+            );
+          }
+          const locator = resolvedClick.locator;
+          await locator.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => {});
           locatorDetectionMs += Date.now() - locStart;
 
           const interactStart = Date.now();
@@ -2849,7 +3147,7 @@ async function executeExperimentLoop(
             .then(() => 'same_tab' as const)
             .catch(() => 'timeout' as const);
 
-          await runWithStaleRetry(() => locator.click({ timeout: 4500 }));
+          await runWithStaleRetry(() => locator.click({ timeout: 3500 }));
           browserInteractionMs += Date.now() - interactStart;
 
           const postStart = Date.now();
@@ -2959,10 +3257,9 @@ async function executeExperimentLoop(
           const query = String(decision.inputValue ?? '').trim();
           const urlBefore = page.url();
           const beforeTextLen = snapshot.bodyExcerpt.length;
+          const searchMeta = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
 
           const locStart = Date.now();
-          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
-          await locator.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
           const submitBtn = snapshot.interactiveElements.find(
             (e) =>
               e.isSearchControl &&
@@ -2970,10 +3267,20 @@ async function executeExperimentLoop(
               (e.tag === 'button' || e.type === 'submit' || e.type === 'image' || e.role === 'button'),
           );
           const submitLocator = submitBtn ? page.locator(`[data-sul-id="${submitBtn.refId}"]`).first() : null;
+          const fillResult = await fillInputReliably({
+            page,
+            refId: decision.targetRefId,
+            meta: searchMeta,
+            value: query,
+            timeoutMs: 2500,
+            onStaleRetry: () => {
+              staleElementRetries += 1;
+            },
+          });
+          const locator = fillResult.usedLocator;
           locatorDetectionMs += Date.now() - locStart;
 
           const interactStart = Date.now();
-          await runWithStaleRetry(() => locator.fill(query, { timeout: 4500 }));
           const submitTransitionPromise = page
             .waitForFunction(
               ({ prevUrl, prevLen }: { prevUrl: string; prevLen: number }) =>
@@ -2986,10 +3293,10 @@ async function executeExperimentLoop(
 
           if (submitLocator) {
             await submitLocator.click({ timeout: 2000 }).catch(async () => {
-              await runWithStaleRetry(() => locator.press('Enter', { timeout: 3000 }));
+              await runWithStaleRetry(() => locator.press('Enter', { timeout: 2500 }));
             });
           } else {
-            await runWithStaleRetry(() => locator.press('Enter', { timeout: 3000 }));
+            await runWithStaleRetry(() => locator.press('Enter', { timeout: 2500 }));
           }
           browserInteractionMs += Date.now() - interactStart;
 
@@ -3004,31 +3311,40 @@ async function executeExperimentLoop(
           const urlAfter = page.url();
           actionObservation = `${actionObservation} Searched "${query}" (${urlBefore !== urlAfter ? `navigated to ${urlAfter}` : 'submitted on current page'}).`.trim();
         } else if (execType === 'type' && decision.targetRefId) {
-          const locStart = Date.now();
-          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
-          await locator.scrollIntoViewIfNeeded({ timeout: 2500 }).catch(() => {});
-          locatorDetectionMs += Date.now() - locStart;
-
+          const typeMeta = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
           const interactStart = Date.now();
-          await runWithStaleRetry(() => locator.fill(String(decision.inputValue ?? ''), { timeout: 4500 }));
+          const fillResult = await fillInputReliably({
+            page,
+            refId: decision.targetRefId,
+            meta: typeMeta,
+            value: String(decision.inputValue ?? ''),
+            timeoutMs: 2500,
+            onStaleRetry: () => {
+              staleElementRetries += 1;
+            },
+          });
           browserInteractionMs += Date.now() - interactStart;
 
-          const verifiedVal = await locator.inputValue({ timeout: 2000 }).catch(() => null);
-          if (verifiedVal !== null) {
-            actionObservation = `${actionObservation} Verified field value="${verifiedVal.slice(0, 60)}".`.trim();
+          if (fillResult.verifiedValue !== null) {
+            actionObservation = `${actionObservation} Verified field value="${fillResult.verifiedValue.slice(0, 60)}" (${fillResult.method}).`.trim();
           }
         } else if (execType === 'select' && decision.targetRefId) {
+          const selectMeta = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
           const locStart = Date.now();
-          const locator = page.locator(`[data-sul-id="${decision.targetRefId}"]`).first();
+          const resolvedSelect = await resolveActionLocator(page, decision.targetRefId, selectMeta);
+          if (!resolvedSelect.state.attached || !resolvedSelect.state.visible || !resolvedSelect.state.enabled) {
+            throw new Error(resolvedSelect.state.reason || `Select element "${decision.targetRefId}" is not interactable.`);
+          }
+          const locator = resolvedSelect.locator;
           locatorDetectionMs += Date.now() - locStart;
 
           const interactStart = Date.now();
           const val = String(decision.inputValue ?? '');
           await runWithStaleRetry(async () => {
             try {
-              await locator.selectOption({ label: val }, { timeout: 4000 });
+              await locator.selectOption({ label: val }, { timeout: 3000 });
             } catch {
-              await locator.selectOption({ value: val }, { timeout: 4000 });
+              await locator.selectOption({ value: val }, { timeout: 3000 });
             }
           });
           browserInteractionMs += Date.now() - interactStart;
@@ -3143,37 +3459,49 @@ async function executeExperimentLoop(
       }
 
       const actionExecDurationMs = Date.now() - actionExecStart;
-      const postCaptureStart = Date.now();
       let postShotMs = 0;
       let postObsMs = 0;
 
-      // Capture screenshot evidence AND next-step DOM snapshot concurrently so observation
-      // matches the exact rendered state without double-counting under task verification.
+      // Capture DOM snapshot FIRST, then screenshot sequentially so renderer resources
+      // never contend and timing telemetry stays strictly non-overlapping.
       const shouldPrecaptureNext = !cachedNextSnapshot && step < input.maxSteps + 1 && !signal.aborted;
-      const [afterShot, precapturedSnap] = await Promise.all([
-        captureScreenshotDataUrl(page).then((s) => {
-          postShotMs = Date.now() - postCaptureStart;
-          return s;
-        }),
-        shouldPrecaptureNext
-          ? capturePageSnapshot(page, { httpStatus: lastHttpStatus })
-              .catch(() => null)
-              .then((snap) => {
-                postObsMs = Date.now() - postCaptureStart;
-                return snap;
-              })
-          : Promise.resolve(null),
-      ]);
-      if (precapturedSnap) {
-        cachedNextSnapshot = precapturedSnap;
+      let precapturedSnap: PageSnapshot | null = null;
+      if (shouldPrecaptureNext) {
+        const obsStepStart = Date.now();
+        precapturedSnap = await capturePageSnapshot(page, { httpStatus: lastHttpStatus }).catch(() => null);
+        postObsMs = Date.now() - obsStepStart;
+        if (precapturedSnap) {
+          cachedNextSnapshot = precapturedSnap;
+        }
       }
 
       const afterUrl = input.isDemoTarget
         ? page.url().replace(demoOrigin, demoDisplayOrigin)
         : page.url();
+      const afterScrollY = precapturedSnap?.scrollY ?? cachedNextSnapshot?.scrollY ?? snapshot.scrollY;
+      const canReuseScreenshot =
+        Boolean(lastFreshScreenshot?.dataUrl) &&
+        lastFreshScreenshot?.url === afterUrl &&
+        lastFreshScreenshot?.scrollY === afterScrollY &&
+        (execType === 'inspect' || execType === 'wait' || (actionStatus === 'failed' && !precapturedSnap?.hasOpenModal));
+
+      let afterShot: string | null = null;
+      if (canReuseScreenshot) {
+        afterShot = lastFreshScreenshot!.dataUrl;
+      } else {
+        const shotStepStart = Date.now();
+        const shotRes = await captureScreenshotDataUrl(page, {
+          timeoutMs: consecutiveScreenshotTimeouts >= 2 ? 1500 : 2500,
+        });
+        postShotMs = Date.now() - shotStepStart;
+        if (shotRes.timedOut) consecutiveScreenshotTimeouts += 1;
+        else if (shotRes.dataUrl) consecutiveScreenshotTimeouts = 0;
+        afterShot = shotRes.dataUrl ?? lastFreshScreenshot?.dataUrl ?? null;
+      }
+
       lastFreshScreenshot = {
         url: afterUrl,
-        scrollY: precapturedSnap?.scrollY ?? snapshot.scrollY,
+        scrollY: afterScrollY,
         dataUrl: afterShot,
       };
 

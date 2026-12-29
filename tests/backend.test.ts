@@ -8,6 +8,7 @@ import {
   capturePageSnapshot,
   closeSharedBrowserForShutdown,
   extractRateLimitOriginKey,
+  fillInputReliably,
   formatListingLevelEvidence,
   getBrowserLaunchArgs,
   isNonEssentialTelemetryRequest,
@@ -37,7 +38,10 @@ import {
   detectTaskIntent,
   executeGeminiJsonWithPolicy,
   extractBudgetConstraint,
+  extractRetryWindow,
   extractSearchQueryFromTask,
+  getInFlightGeminiRequestCount,
+  parseRetryWindowToMs,
   findSearchControls,
   getConfiguredModel,
   getGeminiActionThinkingLevel,
@@ -6103,6 +6107,98 @@ describe('Synthetic User Lab Backend API & Security', () => {
       assert.equal(challengeReady.strategy, 'blocked');
       const challengeSnap = await capturePageSnapshot(page);
       assert.equal(challengeSnap.hasCaptchaOrBlock, true);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('hardens Gemini 503/Retry-After parsing, locator.fill stability & reasons, and fast large-DOM observation', async () => {
+    // 1. Fetch Headers.get('retry-after'), HTTP-date Retry-After, and gRPC UNAVAILABLE -> 503
+    const hdrErr = { headers: new Headers({ 'Retry-After': '4' }), message: 'Service overloaded' };
+    assert.equal(extractRetryWindow(hdrErr), '4s');
+    assert.equal(parseRetryWindowToMs('4s'), 4000);
+    const futureDate = new Date(Date.now() + 3000).toUTCString();
+    const parsedDateMs = parseRetryWindowToMs(futureDate);
+    assert.ok(parsedDateMs >= 500 && parsedDateMs <= 5000, `Expected HTTP-date delta near 3000ms, got ${parsedDateMs}`);
+    const grpcUnavailable = classifyGeminiError({ error: { status: 'UNAVAILABLE', message: 'Backend down' } });
+    assert.equal(grpcUnavailable.code, 'UPSTREAM_ERROR');
+    assert.equal(grpcUnavailable.httpStatus, 503);
+    assert.equal(grpcUnavailable.retryable, true);
+    assert.equal(getInFlightGeminiRequestCount(), 0);
+
+    // 2. Playwright locator.fill pre-checks, stale semantic refresh, overlay handling, and large-DOM speed
+    const pw = isPlaywrightAvailable();
+    assert.equal(pw.available, true);
+    const browser = await chromium.launch({ headless: true, executablePath: pw.executablePath || undefined, args: getBrowserLaunchArgs() });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+      const navLinks = Array.from({ length: 400 }, (_, i) => `<a href="/nav-${i}">Link ${i}</a>`).join('');
+      const labelsAndInputs = Array.from(
+        { length: 40 },
+        (_, i) => `<label for="f-${i}">Field ${i}</label><input id="f-${i}" name="field_${i}" type="text" />`,
+      ).join('');
+      await page.setContent(`
+        <html><head><title>Large Portal</title></head><body>
+          <div style="display:none">HIDDEN_DECOY_TEXT verify you are human</div>
+          <header>${navLinks}</header>
+          <main>
+            <form role="search">
+              <label for="main-q">Search Portal</label>
+              <input id="main-q" name="q" type="search" placeholder="Search articles" />
+            </form>
+            <input id="disabled-field" type="text" disabled />
+            <input id="readonly-field" type="text" readonly value="fixed" />
+            <input id="hidden-field" type="text" style="display:none" />
+            <div id="rich-editor" contenteditable="true" role="textbox" style="width:200px;height:36px;border:1px solid #333;"></div>
+            ${labelsAndInputs}
+          </main>
+        </body></html>
+      `);
+
+      const t0 = Date.now();
+      const snap = await capturePageSnapshot(page);
+      const obsMs = Date.now() - t0;
+      assert.ok(obsMs < 400, `Expected fast large-DOM observation < 400ms, got ${obsMs}ms`);
+      assert.equal(snap.bodyExcerpt.includes('HIDDEN_DECOY_TEXT'), false, 'Hidden display:none text must not leak into bodyExcerpt');
+      assert.equal(snap.hasCaptchaOrBlock, false, 'Hidden CAPTCHA decoy must not trigger false block');
+
+      const searchEl = snap.interactiveElements.find((e) => e.id === 'main-q');
+      assert.ok(searchEl, 'Search input must be captured on 440+ control DOM');
+      assert.ok(searchEl?.text.includes('Search Portal'), 'label[for] map must resolve input label');
+
+      // Normal fill works
+      const fillOk = await fillInputReliably({ page, refId: searchEl!.refId, meta: searchEl, value: 'quantum computing' });
+      assert.equal(fillOk.method, 'fill');
+      assert.equal(fillOk.verifiedValue, 'quantum computing');
+
+      // Stale data-sul-id refreshes cleanly via semantic fallback attributes
+      await page.evaluate(() => {
+        const el = document.getElementById('main-q');
+        el?.removeAttribute('data-sul-id');
+      });
+      const fillRefreshed = await fillInputReliably({ page, refId: searchEl!.refId, meta: searchEl, value: 'renewable energy' });
+      assert.ok(fillRefreshed.usedFallbackSelector, 'Must recover stale element via semantic fallback selector');
+      assert.equal(fillRefreshed.verifiedValue, 'renewable energy');
+
+      // Disabled, readonly, and hidden inputs report actual human-readable reasons fast
+      await assert.rejects(
+        () => fillInputReliably({ page, refId: 'el_missing', meta: { refId: 'el_missing', tag: 'input', id: 'disabled-field', text: '' }, value: 'x' }),
+        /disabled/i,
+      );
+      await assert.rejects(
+        () => fillInputReliably({ page, refId: 'el_missing', meta: { refId: 'el_missing', tag: 'input', id: 'readonly-field', text: '' }, value: 'x' }),
+        /read-only/i,
+      );
+      await assert.rejects(
+        () => fillInputReliably({ page, refId: 'el_missing', meta: { refId: 'el_missing', tag: 'input', id: 'hidden-field', text: '' }, value: 'x' }),
+        /hidden|detached/i,
+      );
+
+      // Contenteditable works
+      const editorEl = snap.interactiveElements.find((e) => e.id === 'rich-editor');
+      assert.ok(editorEl, 'contenteditable textbox should be detected');
+      const ceRes = await fillInputReliably({ page, refId: editorEl!.refId, meta: editorEl, value: 'Hello world' });
+      assert.equal(ceRes.verifiedValue, 'Hello world');
     } finally {
       await browser.close();
     }

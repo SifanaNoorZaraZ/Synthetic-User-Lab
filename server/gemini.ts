@@ -306,6 +306,24 @@ function getAiClient(): GoogleGenAI | null {
   return cachedClient;
 }
 
+function readHeaderValue(headers: unknown, name: string): string | number | null {
+  if (!headers || typeof headers !== 'object') return null;
+  const getter = (headers as { get?: unknown }).get;
+  if (typeof getter === 'function') {
+    const val = (getter as (k: string) => unknown).call(headers, name) ?? (getter as (k: string) => unknown).call(headers, name.toLowerCase());
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+  }
+  const rec = headers as Record<string, unknown>;
+  for (const [k, v] of Object.entries(rec)) {
+    if (k.toLowerCase() === name.toLowerCase()) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+  }
+  return null;
+}
+
 export function extractRetryWindow(err: unknown): string | null {
   const raw = err instanceof Error ? err.message : String(err);
   const msgMatch =
@@ -317,10 +335,10 @@ export function extractRetryWindow(err: unknown): string | null {
     if (cleaned) return cleaned;
   }
   if (err && typeof err === 'object') {
-    const maybeHeaders = (err as { headers?: Record<string, unknown> }).headers;
-    const headerVal = maybeHeaders?.['retry-after'] ?? maybeHeaders?.['Retry-After'];
+    const obj = err as { headers?: unknown; response?: { headers?: unknown } };
+    const headerVal = readHeaderValue(obj.headers, 'retry-after') ?? readHeaderValue(obj.response?.headers, 'retry-after');
     if (typeof headerVal === 'string' && headerVal.trim()) {
-      return /^\d+$/.test(headerVal.trim()) ? `${headerVal.trim()}s` : headerVal.trim();
+      return /^\d+(?:\.\d+)?$/.test(headerVal.trim()) ? `${headerVal.trim()}s` : headerVal.trim();
     }
     if (typeof headerVal === 'number' && Number.isFinite(headerVal) && headerVal > 0) {
       return `${headerVal}s`;
@@ -331,21 +349,30 @@ export function extractRetryWindow(err: unknown): string | null {
 
 export function parseRetryWindowToMs(retryWindow: string | null | undefined): number {
   if (!retryWindow || !retryWindow.trim()) return 60_000;
-  const raw = retryWindow.trim().toLowerCase();
-  if (/^\d+(?:\.\d+)?$/.test(raw)) {
-    return Math.min(24 * 60 * 60 * 1000, Math.max(1_000, Math.round(Number(raw) * 1000)));
+  const raw = retryWindow.trim();
+  const lower = raw.toLowerCase();
+  if (/^\d+(?:\.\d+)?$/.test(lower)) {
+    return Math.min(24 * 60 * 60 * 1000, Math.max(500, Math.round(Number(lower) * 1000)));
+  }
+  // Support RFC 7231 HTTP-date Retry-After headers (e.g. "Wed, 29 Dec 2026 16:05:00 GMT")
+  if (/[a-z]{3},\s+\d{1,2}\s+[a-z]{3}\s+\d{4}/i.test(raw) || /^\d{4}-\d{2}-\d{2}t/i.test(raw)) {
+    const parsedTs = Date.parse(raw);
+    if (Number.isFinite(parsedTs)) {
+      const delta = parsedTs - Date.now();
+      return Math.min(24 * 60 * 60 * 1000, Math.max(500, delta));
+    }
   }
   let totalMs = 0;
-  const h = raw.match(/(\d+(?:\.\d+)?)\s*h/);
-  const m = raw.match(/(\d+(?:\.\d+)?)\s*m(?!s)/);
-  const s = raw.match(/(\d+(?:\.\d+)?)\s*s/);
-  const ms = raw.match(/(\d+(?:\.\d+)?)\s*ms/);
+  const h = lower.match(/(\d+(?:\.\d+)?)\s*h/);
+  const m = lower.match(/(\d+(?:\.\d+)?)\s*m(?!s)/);
+  const s = lower.match(/(\d+(?:\.\d+)?)\s*s/);
+  const ms = lower.match(/(\d+(?:\.\d+)?)\s*ms/);
   if (h) totalMs += Number(h[1]) * 3_600_000;
   if (m) totalMs += Number(m[1]) * 60_000;
   if (s) totalMs += Number(s[1]) * 1_000;
   if (ms) totalMs += Number(ms[1]);
   if (totalMs <= 0 || !Number.isFinite(totalMs)) return 60_000;
-  return Math.min(24 * 60 * 60 * 1000, Math.max(1_000, Math.round(totalMs)));
+  return Math.min(24 * 60 * 60 * 1000, Math.max(500, Math.round(totalMs)));
 }
 
 function formatRemainingWindow(ms: number): string {
@@ -412,16 +439,26 @@ export function resetGeminiCooldownForTesting(): void {
 
 function extractHttpStatus(err: unknown): number | null {
   if (err && typeof err === 'object') {
-    const rec = err as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } };
-    for (const candidate of [rec.status, rec.statusCode, rec.response?.status]) {
+    const rec = err as { status?: unknown; statusCode?: unknown; response?: { status?: unknown }; error?: { code?: unknown; status?: unknown } };
+    for (const candidate of [rec.status, rec.statusCode, rec.response?.status, rec.error?.code]) {
       if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599) {
         return candidate;
       }
     }
+    const statusName = typeof rec.error?.status === 'string' ? rec.error.status.toUpperCase() : '';
+    if (statusName === 'UNAVAILABLE') return 503;
+    if (statusName === 'DEADLINE_EXCEEDED') return 504;
+    if (statusName === 'RESOURCE_EXHAUSTED') return 429;
+    if (statusName === 'UNAUTHENTICATED') return 401;
+    if (statusName === 'PERMISSION_DENIED') return 403;
+    if (statusName === 'INTERNAL') return 500;
   }
   const raw = err instanceof Error ? err.message : String(err);
   const m = raw.match(/\b(?:HTTP|status(?:\s+code)?)\s*[:=]?\s*([45]\d{2})\b/i) || raw.match(/\b(429|401|403|500|502|503|504)\b/);
-  return m?.[1] ? Number(m[1]) : null;
+  if (m?.[1]) return Number(m[1]);
+  if (/\bUNAVAILABLE\b/.test(raw)) return 503;
+  if (/\bDEADLINE_EXCEEDED\b/.test(raw)) return 504;
+  return null;
 }
 
 function sanitizeProviderErrorDetail(err: unknown): string | null {
@@ -697,8 +734,8 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
 > {
   const maxRetries = Math.min(2, Math.max(0, Math.round(params.maxRetries ?? getGeminiMaxRetries())));
   const baseTimeoutMs = params.timeoutMs ?? getGeminiTimeoutMs();
-  const retryBaseDelayMs = params.retryBaseDelayMs ?? 750;
-  const maxDelayMs = params.maxDelayMs ?? 8000;
+  const retryBaseDelayMs = params.retryBaseDelayMs ?? 550;
+  const maxDelayMs = params.maxDelayMs ?? 6000;
   const retryOnLongTimeout = params.retryOnLongTimeout ?? process.env.GEMINI_RETRY_ON_TIMEOUT === 'true';
   const model = params.model ?? getConfiguredModel();
   const stage = params.stage ?? 'action';
@@ -919,6 +956,12 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
   };
 }
 
+const inFlightGeminiRequests = new Map<string, Promise<{ data: unknown; apiMeta: GeminiCallMeta } | { error: string; code: string; apiMeta: GeminiCallMeta }>>();
+
+export function getInFlightGeminiRequestCount(): number {
+  return inFlightGeminiRequests.size;
+}
+
 async function callGeminiJson<T>(params: {
   systemInstruction: string;
   input: string;
@@ -977,8 +1020,18 @@ async function callGeminiJson<T>(params: {
     };
   }
 
+  // Deduplicate identical concurrent in-flight requests so upstream 503/slow spikes never trigger double calls
+  const dedupKey = crypto
+    .createHash('sha256')
+    .update(`${model}|${stage}|${params.thinkingLevel ?? ''}|${params.systemInstruction}|${params.input}`)
+    .digest('hex');
+  const existingFlight = inFlightGeminiRequests.get(dedupKey);
+  if (existingFlight && !params.signal?.aborted) {
+    return (await existingFlight) as { data: T; apiMeta: GeminiCallMeta } | { error: string; code: string; apiMeta: GeminiCallMeta };
+  }
+
   const timeoutMs = params.timeoutMs ?? getGeminiTimeoutMs();
-  return executeGeminiJsonWithPolicy<T>({
+  const flight = executeGeminiJsonWithPolicy<T>({
     timeoutMs,
     maxRetries: params.maxRetries ?? getGeminiMaxRetries(),
     deadlineAtMs: params.deadlineAtMs,
@@ -1002,6 +1055,16 @@ async function callGeminiJson<T>(params: {
         { signal, maxRetries: 0, timeout: timeoutMs } as unknown as Parameters<typeof ai.interactions.create>[1],
       ),
   });
+  if (!params.signal) {
+    inFlightGeminiRequests.set(dedupKey, flight as Promise<{ data: unknown; apiMeta: GeminiCallMeta } | { error: string; code: string; apiMeta: GeminiCallMeta }>);
+  }
+  try {
+    return await flight;
+  } finally {
+    if (!params.signal) {
+      inFlightGeminiRequests.delete(dedupKey);
+    }
+  }
 }
 
 export function buildPersonaConditionSystemPrompt(persona: Persona, condition: ExperimentCondition): string {
