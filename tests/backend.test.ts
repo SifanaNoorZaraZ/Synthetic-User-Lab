@@ -9,6 +9,7 @@ import {
   closeSharedBrowserForShutdown,
   extractRateLimitOriginKey,
   formatListingLevelEvidence,
+  getBrowserLaunchArgs,
   isNonEssentialTelemetryRequest,
   isPlaywrightAvailable,
   isRateLimitResponse,
@@ -55,6 +56,7 @@ import {
   resetGeminiCooldownForTesting,
   validateAgentDecision,
   verifyInfoRetrievalEvidence,
+  verifyProductDiscoveryEvidence,
   verifyRegistrationMilestones,
   type ObservedProductRecord,
 } from '../server/gemini.ts';
@@ -3566,12 +3568,13 @@ describe('Synthetic User Lab Backend API & Security', () => {
       delete process.env.GEMINI_TIMEOUT_MS;
       delete process.env.GEMINI_EVAL_TIMEOUT_MS;
       assert.equal(getConfiguredModel(), 'gemini-3.5-flash-lite');
-      assert.equal(getGeminiActionThinkingLevel(), 'low');
-      assert.equal(getGeminiEvalThinkingLevel(), 'medium');
+      assert.equal(getGeminiActionThinkingLevel(), 'minimal');
+      assert.equal(getGeminiEvalThinkingLevel(), 'low');
       assert.ok(getGeminiTimeoutMs() >= 25_000, `Expected flash-lite action timeout >= 25000ms, got ${getGeminiTimeoutMs()}`);
       assert.ok(getGeminiEvalTimeoutMs() >= 35_000, `Expected flash-lite eval timeout >= 35000ms, got ${getGeminiEvalTimeoutMs()}`);
 
       process.env.GEMINI_MODEL = 'gemini-helium';
+      assert.equal(getGeminiActionThinkingLevel(), 'minimal');
       assert.equal(getGeminiEvalThinkingLevel(), 'low');
       assert.ok(getGeminiTimeoutMs() >= 60_000, `Expected helium action timeout >= 60000ms, got ${getGeminiTimeoutMs()}`);
       assert.ok(getGeminiEvalTimeoutMs() >= 75_000, `Expected helium eval timeout >= 75000ms, got ${getGeminiEvalTimeoutMs()}`);
@@ -5894,6 +5897,214 @@ describe('Synthetic User Lab Backend API & Security', () => {
       if (ctx2) await ctx2.close().catch(() => {});
       releaseBrowserInstance();
       await closeSharedBrowserForShutdown();
+    }
+  });
+
+  it('optimizes Gemini latency/payload with full persona fidelity, verifies product-discovery budgets from DOM, records non-overlapping sub-phase timings, and applies 512MB-safe Chromium flags', async () => {
+    const p1 = DEFAULT_PERSONAS[0];
+    const sysE2 = buildPersonaConditionSystemPrompt(p1, 'E2');
+    const sysE3 = buildPersonaConditionSystemPrompt(p1, 'E3');
+    assert.ok(sysE2.includes(p1.behaviour) && sysE2.includes(p1.profile), 'E2 system prompt must preserve full persona profile');
+    assert.ok(sysE3.includes('ADDITIONAL E3 HUMAN CONSTRAINTS ACTIVE'), 'E3 system prompt must preserve human constraints');
+
+    // Action prompt stays compact when product listings are already loaded
+    const richSnap = {
+      url: 'https://shop.example/search?q=lipstick',
+      title: 'Lipstick Results',
+      headings: ['Results', 'Filters', 'Sort', 'Brands', 'Price', 'Offers', 'Delivery'],
+      bodyExcerpt: 'x'.repeat(2800),
+      interactiveElements: Array.from({ length: 45 }, (_, i) => ({
+        refId: `el_${i}`,
+        tag: i === 0 ? 'input' : 'a',
+        type: i === 0 ? 'search' : undefined,
+        isSearchControl: i === 0,
+        text: `Lipstick Shade Option ${i}`,
+        href: `https://shop.example/p/${i}`,
+        priority: i < 8 ? 10 : 1,
+      })),
+      productListings: [
+        { title: 'Velvet Matte Lipstick Ruby', price: '₹299', rating: '4.4 out of 5 stars', reviews: '(842)' },
+        { title: 'Hydra Satin Lipstick Nude', price: '₹449', rating: '4.2 out of 5 stars', reviews: '(310)' },
+        { title: 'Luxury Couture Lipstick Gold', price: '₹1,299', rating: '4.7 out of 5 stars', reviews: '(120)' },
+      ],
+      visibleErrors: [],
+      hasCaptchaOrBlock: false,
+      hasLoginWall: false,
+      hasPaymentForm: false,
+      scrollY: 0,
+      scrollHeight: 3200,
+    };
+    const prompt = buildActionPromptPayload({
+      taskDescription: 'Find me lipsticks under 500.',
+      condition: 'E2',
+      persona: p1,
+      snapshot: richSnap,
+      history: [],
+      stepNumber: 2,
+      maxSteps: 8,
+    });
+    assert.ok(prompt.length < 4000, `Expected compact listing-loaded prompt < 4000 chars, got ${prompt.length}`);
+    assert.ok(prompt.includes('el_0'), 'Search control must be preserved after element prioritization');
+    assert.ok(prompt.includes('₹299') && prompt.includes('₹449'), 'Matching product prices must remain in prompt');
+
+    // Separate networkLatencyMs and parseMs recorded inside executeGeminiJsonWithPolicy
+    const policyRes = await executeGeminiJsonWithPolicy<{ actionType: string }>({
+      timeoutMs: 3000,
+      maxRetries: 0,
+      executor: async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        return { output_text: '{"actionType":"stop"}' };
+      },
+    });
+    assert.ok('data' in policyRes);
+    assert.equal(policyRes.data.actionType, 'stop');
+    assert.ok((policyRes.apiMeta.networkLatencyMs ?? 0) >= 20, `Expected networkLatencyMs >= 20ms, got ${policyRes.apiMeta.networkLatencyMs}`);
+    assert.ok(typeof policyRes.apiMeta.parseMs === 'number' && policyRes.apiMeta.parseMs >= 0);
+
+    // Deterministic product-discovery budget verification (names + prices + cap <= 500)
+    const okCheck = verifyProductDiscoveryEvidence({
+      taskDescription: 'Find me lipsticks under 500.',
+      listings: richSnap.productListings,
+      pageContextText: 'Lipstick Results',
+    });
+    assert.equal(okCheck.verified, true);
+    assert.equal(okCheck.withinBudgetCount, 2);
+    assert.ok(okCheck.summary.includes('₹299') && okCheck.summary.includes('₹449'));
+
+    const overBudgetCheck = verifyProductDiscoveryEvidence({
+      taskDescription: 'Find me lipsticks under 200.',
+      listings: richSnap.productListings,
+      pageContextText: 'Lipstick Results',
+    });
+    assert.equal(overBudgetCheck.verified, false);
+
+    const emptyCheck = verifyProductDiscoveryEvidence({
+      taskDescription: 'Find me lipsticks under 500.',
+      listings: [],
+    });
+    assert.equal(emptyCheck.verified, false);
+
+    // Render 512MB free-tier safe Chromium flags remain active
+    const args = getBrowserLaunchArgs();
+    assert.ok(args.includes('--no-sandbox'));
+    assert.ok(args.includes('--disable-dev-shm-usage'));
+    assert.ok(args.includes('--disable-software-rasterizer'));
+    assert.ok(args.includes('--renderer-process-limit=2'));
+    assert.ok(args.some((a) => a.startsWith('--js-flags=--max-old-space-size=')));
+  });
+
+  it('applies universal search, readiness, catalog extraction, and bot-gate detection across diverse website categories', async () => {
+    // 1. Query extraction strips generic domains without hardcoded brand lists
+    assert.equal(extractSearchQueryFromTask('Find scholarships on example-university.edu'), 'scholarships');
+    assert.equal(extractSearchQueryFromTask('Find running shoes on mystore.example.com'), 'running shoe');
+
+    // 2. Shared engine contains zero retailer-specific selectors or variable names
+    const fs = await import('node:fs');
+    const sharedEngineSrc =
+      fs.readFileSync('server/browserAgent.ts', 'utf8') +
+      fs.readFileSync('server/gemini.ts', 'utf8') +
+      fs.readFileSync('server/security.ts', 'utf8');
+    for (const forbidden of [
+      'twotabsearchtextbox',
+      'nav-search-submit',
+      'amazonCards',
+      'hasAmazonCaptchaForm',
+      's-search-result',
+      'product_pod',
+      'ws-icon-star',
+    ]) {
+      assert.equal(sharedEngineSrc.includes(forbidden), false, `Shared engine must not contain site-specific token: ${forbidden}`);
+    }
+
+    const pw = isPlaywrightAvailable();
+    assert.equal(pw.available, true);
+    const browser = await chromium.launch({ headless: true, executablePath: pw.executablePath || undefined, args: getBrowserLaunchArgs() });
+    try {
+      const page = await browser.newPage();
+
+      // 3. University portal search detection
+      await page.setContent(`
+        <html><head><title>State University</title></head><body>
+          <header>${Array.from({ length: 40 }, (_, i) => `<a href="/dept-${i}">Dept ${i}</a>`).join('')}</header>
+          <form role="search" action="/search">
+            <input id="campus-search-box" type="search" name="query" placeholder="Search programs and courses" />
+            <button id="campus-search-submit" type="submit">Find</button>
+          </form>
+          <main><h1>Academic Programs</h1><p>Explore undergraduate and graduate degrees across engineering, humanities, and sciences.</p></main>
+        </body></html>
+      `);
+      const uniReady = await waitForPageReady(page, { maxWaitMs: 1200 });
+      assert.equal(uniReady.ready, true);
+      const uniSnap = await capturePageSnapshot(page);
+      const uniSearch = findSearchControls(uniSnap.interactiveElements);
+      assert.equal(uniSearch.searchInput?.id, 'campus-search-box');
+      assert.equal(uniSearch.searchSubmit?.id, 'campus-search-submit');
+
+      // 4. Government / registration form readiness
+      await page.setContent(`
+        <html><head><title>Permit Application</title></head><body>
+          <h1>Apply</h1>
+          <form action="/submit">
+            <input name="fullName" type="text" placeholder="Full Name" />
+            <input name="email" type="email" placeholder="Email Address" />
+            <button type="submit">Submit</button>
+          </form>
+        </body></html>
+      `);
+      const formReady = await waitForPageReady(page, { maxWaitMs: 1200 });
+      assert.equal(formReady.ready, true);
+      assert.equal(formReady.strategy, 'form');
+
+      // 5. News/info static page readiness & zero false product listings
+      await page.setContent(`
+        <html><head><title>City News</title></head><body>
+          <nav><a href="/">Home</a><a href="/world">World</a><a href="/tech">Tech</a></nav>
+          <main><article><h2>Transit Expansion Approved</h2><p>The municipal council approved a multi-year rail expansion plan connecting suburban campuses to downtown stations with electric commuter trains.</p></article></main>
+        </body></html>
+      `);
+      const newsReady = await waitForPageReady(page, { maxWaitMs: 1200 });
+      assert.equal(newsReady.ready, true);
+      assert.equal(newsReady.strategy, 'static');
+      const newsSnap = await capturePageSnapshot(page);
+      assert.equal(newsSnap.productListings?.length ?? 0, 0);
+
+      // 6. Universal schema.org Product catalog extraction (no site-specific classes)
+      await page.setContent(`
+        <html><head><title>Outdoor Gear Store</title></head><body>
+          <h1>Catalog</h1>
+          <div itemscope itemtype="https://schema.org/Product" data-product-id="sku-101">
+            <h2 itemprop="name"><a href="/item/101" title="Trail Running Shoes — Waterproof">Trail Running Shoes...</a></h2>
+            <span itemprop="price">$79.99</span>
+            <span itemprop="ratingValue" aria-label="4.6 out of 5 stars">4.6 out of 5</span>
+            <span itemprop="reviewCount">128 reviews</span>
+          </div>
+          <div itemscope itemtype="https://schema.org/Product" data-product-id="">
+            <h2>Sponsored Placeholder</h2>
+          </div>
+        </body></html>
+      `);
+      const catReady = await waitForPageReady(page, { maxWaitMs: 1200 });
+      assert.equal(catReady.ready, true);
+      assert.equal(catReady.strategy, 'commerce');
+      const catSnap = await capturePageSnapshot(page);
+      assert.equal(catSnap.productListings?.length, 1);
+      assert.equal(catSnap.productListings?.[0]?.title, 'Trail Running Shoes — Waterproof');
+      assert.equal(catSnap.productListings?.[0]?.price, '$79.99');
+      assert.ok(catSnap.productListings?.[0]?.rating?.includes('4.6'));
+      assert.ok(catSnap.productListings?.[0]?.reviews?.includes('128'));
+
+      // 7. Generic challenge form CAPTCHA detection on any domain
+      await page.setContent(`
+        <html><head><title>Security Check</title></head><body>
+          <form id="challenge-form" action="/cdn-cgi/challenge-platform"><button type="submit">Verify</button></form>
+        </body></html>
+      `);
+      const challengeReady = await waitForPageReady(page, { maxWaitMs: 1200 });
+      assert.equal(challengeReady.strategy, 'blocked');
+      const challengeSnap = await capturePageSnapshot(page);
+      assert.equal(challengeSnap.hasCaptchaOrBlock, true);
+    } finally {
+      await browser.close();
     }
   });
 });

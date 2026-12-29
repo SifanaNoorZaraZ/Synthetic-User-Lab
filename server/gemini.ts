@@ -122,6 +122,11 @@ export interface GeminiCallMeta {
   providerError?: string | null;
   retryCount?: number;
   stage?: 'action' | 'evaluation';
+  promptPrepMs?: number | null;
+  networkLatencyMs?: number | null;
+  parseMs?: number | null;
+  validationMs?: number | null;
+  promptChars?: number | null;
 }
 
 export interface AgentDecision {
@@ -183,12 +188,24 @@ export function getGeminiEvalTimeoutMs(): number {
   return Number.isFinite(n) ? Math.min(180000, Math.max(5000, Math.round(n))) : fallbackDefault;
 }
 
+export function supportsMinimalThinking(model = getConfiguredModel()): boolean {
+  return /flash-lite|lite|gemini-helium/i.test(model);
+}
+
 export function getGeminiActionThinkingLevel(): 'minimal' | 'low' | 'medium' | 'high' {
-  return 'low';
+  const override = process.env.GEMINI_ACTION_THINKING_LEVEL?.trim().toLowerCase();
+  if (override === 'minimal' || override === 'low' || override === 'medium' || override === 'high') {
+    return override;
+  }
+  return supportsMinimalThinking() ? 'minimal' : 'low';
 }
 
 export function getGeminiEvalThinkingLevel(): 'minimal' | 'low' | 'medium' | 'high' {
-  return isFastGeminiModel() ? 'medium' : 'low';
+  const override = process.env.GEMINI_EVAL_THINKING_LEVEL?.trim().toLowerCase();
+  if (override === 'minimal' || override === 'low' || override === 'medium' || override === 'high') {
+    return override;
+  }
+  return 'low';
 }
 
 export function getGeminiMaxRetries(): number {
@@ -752,7 +769,10 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
 
     attemptsMade += 1;
     try {
+      const networkStart = Date.now();
       const interaction = await runAttemptWithAbort(params.executor, attemptTimeoutMs, params.signal);
+      const networkLatencyMs = Date.now() - networkStart;
+      const parseStart = Date.now();
       const rawText = interaction?.output_text;
       if (typeof rawText !== 'string' || !rawText.trim()) {
         throw new Error('Invalid API response: empty response body from Gemini.');
@@ -761,6 +781,7 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
       if (!parsed || typeof parsed !== 'object') {
         throw new Error('Invalid API response: malformed JSON returned by Gemini.');
       }
+      const parseMs = Date.now() - parseStart;
       return {
         data: parsed,
         attemptsMade,
@@ -771,6 +792,8 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
           error: null,
           retryWindow: null,
           latencyMs: Date.now() - callStarted,
+          networkLatencyMs,
+          parseMs,
           model,
           httpStatus: 200,
           providerError: null,
@@ -1187,20 +1210,24 @@ export function buildActionPromptPayload(params: {
   stepNumber: number;
   maxSteps: number;
   observedProducts?: ObservedProductRecord[];
+  taskIntent?: TaskIntentInfo;
 }): string {
   const { snapshot, taskDescription, persona, condition, history, stepNumber, maxSteps, observedProducts = [] } = params;
-  const recentHistory = condition === 'E3' ? history.slice(-3) : history.slice(-6);
+  const intent = params.taskIntent || detectTaskIntent(taskDescription);
+  const recentHistory = condition === 'E3' ? history.slice(-3) : history.slice(-5);
 
   const historyText = recentHistory.length
     ? recentHistory
         .map(
           (a) =>
-            `#${a.actionNumber} [${a.actionType}] "${a.targetElement.slice(0, 50)}" => ${a.status}${a.errorDetails ? ` (err: ${a.errorDetails.slice(0, 80)})` : ''}${a.observation ? ` | ${a.observation.slice(0, 130)}` : ''}`,
+            `#${a.actionNumber} [${a.actionType}] "${a.targetElement.slice(0, 45)}" => ${a.status}${a.errorDetails ? ` (err: ${a.errorDetails.slice(0, 70)})` : ''}${a.observation ? ` | ${a.observation.slice(0, 110)}` : ''}`,
         )
         .join('\n')
     : 'None (initial page).';
 
-  // Prioritize modal, form, search, and high-priority controls so trimming to 40 never drops critical actions
+  const hasLoadedListings = (snapshot.productListings?.length || 0) >= 2;
+  const elementCap = intent.kind === 'product_discovery' && hasLoadedListings ? 24 : 32;
+  // Prioritize modal, form, search, and high-priority controls so trimming never drops critical actions
   const prioritizedElements = [...snapshot.interactiveElements]
     .sort((a, b) => {
       const score = (e: InteractiveElementInfo) =>
@@ -1212,7 +1239,7 @@ export function buildActionPromptPayload(params: {
         (e.isNewsletterInput ? 50 : 0);
       return score(b) - score(a);
     })
-    .slice(0, 40);
+    .slice(0, elementCap);
 
   const elementsText = prioritizedElements
     .map((el) => {
@@ -1257,7 +1284,7 @@ export function buildActionPromptPayload(params: {
     : '';
 
   const remainingBudget = Math.max(0, maxSteps - stepNumber + 1);
-  const intent = detectTaskIntent(taskDescription);
+  const excerptLimit = intent.kind === 'information_retrieval' ? 1200 : hasLoadedListings ? 650 : 900;
   const observedText = observedProducts.length
     ? observedProducts
         .map(
@@ -1273,8 +1300,8 @@ export function buildActionPromptPayload(params: {
     `COND: ${condition} (${EXPERIMENT_CONDITIONS[condition].name}) | PERSONA: ${condition === 'E1' ? 'Baseline' : `${persona.code} ${persona.name}`}`,
     `STEP: ${stepNumber}/${maxSteps} (remaining=${remainingBudget}) | SCROLL: ${snapshot.scrollY}/${snapshot.scrollHeight}`,
     `URL: ${snapshot.url} | TITLE: ${snapshot.title}`,
-    `HEADINGS: ${snapshot.headings.slice(0, 8).join(' | ') || 'None'}`,
-    `ERRORS: ${snapshot.visibleErrors.slice(0, 5).join(' | ') || 'None'} | FLAGS: captcha=${snapshot.hasCaptchaOrBlock}, login=${snapshot.hasLoginWall}, pay=${snapshot.hasPaymentForm}`,
+    `HEADINGS: ${snapshot.headings.slice(0, 6).join(' | ') || 'None'}`,
+    `ERRORS: ${snapshot.visibleErrors.slice(0, 4).join(' | ') || 'None'} | FLAGS: captcha=${snapshot.hasCaptchaOrBlock}, login=${snapshot.hasLoginWall}, pay=${snapshot.hasPaymentForm}`,
     `OBSERVED PRODUCTS (verified detail pages inspected: ${observedProducts.filter((p) => p.source === 'detail_page').length}):\n${observedText}`,
   ];
   if (intent.wantsComparison) {
@@ -1297,7 +1324,7 @@ export function buildActionPromptPayload(params: {
   if (detailText) sections.push(`CURRENT PRODUCT DETAIL:\n${detailText}`);
   sections.push(
     `VISIBLE LISTINGS (listing-level only — NOT verified product-detail inspections):\n${productsText}`,
-    `EXCERPT:\n${snapshot.bodyExcerpt.slice(0, 1200)}`,
+    `EXCERPT:\n${snapshot.bodyExcerpt.slice(0, excerptLimit)}`,
     `ELEMENTS:\n${elementsText || '(none)'}`,
     `HISTORY:\n${historyText}`,
     'Return next single action as lowercase JSON (actionType="search" accepts search refId + inputValue; stop with taskAppearsComplete=true only with visible DOM evidence; include personaBehaviorNote for E2/E3 and e3ConstraintNote for E3 explaining how traits/constraints shaped this step).',
@@ -1315,12 +1342,15 @@ export async function decideNextAgentAction(params: {
   maxSteps: number;
   forceFallback?: boolean;
   observedProducts?: ObservedProductRecord[];
+  taskIntent?: TaskIntentInfo;
   deadlineAtMs?: number;
   signal?: AbortSignal;
 }): Promise<AgentDecision> {
   const { snapshot, taskDescription, persona, condition, history, stepNumber, maxSteps, observedProducts = [], deadlineAtMs, signal } = params;
 
   if (!params.forceFallback) {
+    const promptPrepStart = Date.now();
+    const resolvedIntent = params.taskIntent || detectTaskIntent(taskDescription);
     const prompt = buildActionPromptPayload({
       taskDescription,
       condition,
@@ -1330,31 +1360,38 @@ export async function decideNextAgentAction(params: {
       stepNumber,
       maxSteps,
       observedProducts,
+      taskIntent: resolvedIntent,
     });
+
+    const schemaProperties: Record<string, unknown> = {
+      actionType: {
+        type: 'string',
+        enum: ['navigate', 'click', 'type', 'search', 'scroll', 'select', 'press', 'wait', 'inspect', 'go_back', 'stop'],
+      },
+      targetRefId: { type: ['string', 'null'] },
+      targetDescription: { type: 'string' },
+      inputValue: { type: ['string', 'null'] },
+      reasoningSummary: { type: 'string' },
+      observation: { type: 'string' },
+      usabilityNote: { type: ['string', 'null'] },
+      ...(condition !== 'E1' ? { personaBehaviorNote: { type: ['string', 'null'] } } : {}),
+      ...(condition === 'E3' ? { e3ConstraintNote: { type: ['string', 'null'] } } : {}),
+      taskAppearsComplete: { type: 'boolean' },
+      completionEvidence: { type: ['string', 'null'] },
+      shouldStopReason: { type: ['string', 'null'] },
+      ...(resolvedIntent.kind === 'information_retrieval'
+        ? {
+            extractedDefinition: { type: ['string', 'null'] },
+            identifiedKeyComponents: { type: 'array', items: { type: 'string' } },
+            extractedSummary: { type: ['string', 'null'] },
+            supportingText: { type: ['string', 'null'] },
+          }
+        : {}),
+    };
 
     const schema = {
       type: 'object',
-      properties: {
-        actionType: {
-          type: 'string',
-          enum: ['navigate', 'click', 'type', 'search', 'scroll', 'select', 'press', 'wait', 'inspect', 'go_back', 'stop'],
-        },
-        targetRefId: { type: ['string', 'null'] },
-        targetDescription: { type: 'string' },
-        inputValue: { type: ['string', 'null'] },
-        reasoningSummary: { type: 'string' },
-        observation: { type: 'string' },
-        usabilityNote: { type: ['string', 'null'] },
-        personaBehaviorNote: { type: ['string', 'null'] },
-        e3ConstraintNote: { type: ['string', 'null'] },
-        taskAppearsComplete: { type: 'boolean' },
-        completionEvidence: { type: ['string', 'null'] },
-        shouldStopReason: { type: ['string', 'null'] },
-        extractedDefinition: { type: ['string', 'null'] },
-        identifiedKeyComponents: { type: 'array', items: { type: 'string' } },
-        extractedSummary: { type: ['string', 'null'] },
-        supportingText: { type: ['string', 'null'] },
-      },
+      properties: schemaProperties,
       required: [
         'actionType',
         'targetDescription',
@@ -1366,6 +1403,8 @@ export async function decideNextAgentAction(params: {
 
     const systemInstruction = buildPersonaConditionSystemPrompt(persona, condition);
     const systemPromptDigest = computePromptDigest(systemInstruction);
+    const promptChars = systemInstruction.length + prompt.length;
+    const promptPrepMs = Date.now() - promptPrepStart;
 
     const result = await callGeminiJson<{
       actionType: string;
@@ -1397,6 +1436,7 @@ export async function decideNextAgentAction(params: {
     });
 
     if ('data' in result) {
+      const validationStart = Date.now();
       const d = result.data;
       const normalizedAction = String(d.actionType || '').trim().toLowerCase() as ActionType;
       const safeAction = VALID_ACTIONS.has(normalizedAction) ? normalizedAction : 'inspect';
@@ -1433,11 +1473,23 @@ export async function decideNextAgentAction(params: {
             : null,
         systemPromptDigest,
         conditionApplied: condition,
-        apiMeta: result.apiMeta,
+        apiMeta: {
+          ...result.apiMeta,
+          promptPrepMs,
+          promptChars,
+        },
       };
       const validated = validateAgentDecision(rawDecision, snapshot);
+      const validationMs = Date.now() - validationStart;
+      if (validated.decision.apiMeta) {
+        validated.decision.apiMeta.validationMs = validationMs;
+      }
       return validated.decision;
     }
+
+    // Attach promptPrepMs/promptChars on failed calls as well for accurate telemetry
+    result.apiMeta.promptPrepMs = promptPrepMs;
+    result.apiMeta.promptChars = promptChars;
 
     // Fall through to clearly labelled deterministic fallback with exact error reason & code
     const fb = decideFallbackAction({ taskDescription, persona, condition, snapshot, history, observedProducts });
@@ -1546,7 +1598,7 @@ export function extractSearchQueryFromTask(taskDescription: string): string {
 
   // Isolate only the primary clause before comparison/navigation instructions (", open ...", "; compare ...", " and compare ...")
   const primaryClause = raw
-    .replace(/\bon\s+(?:amazon(?:\.[a-z.]+)?|flipkart|myntra|the website|this site|this store|this page)\b/gi, '')
+    .replace(/\bon\s+(?:the\s+(?:website|site|store|page)|this\s+(?:website|site|store|page)|(?:[a-z0-9-]+\.)+[a-z]{2,})\b/gi, '')
     .split(/[,;]|\b(?:then|and\s+(?:open|compare|inspect|check|read|navigate|return|list|summarize|verify|review|extract))\b/i)[0]
     .replace(/[.,;!?]+$/g, '')
     .trim();
@@ -2041,8 +2093,8 @@ export function findSearchControls(elements: InteractiveElementInfo[]): {
     let score = 0;
     if (el.isSearchControl) score += 8;
     if (type === 'search' || role === 'searchbox') score += 10;
-    if (id === 'twotabsearchtextbox' || id.includes('searchtextbox')) score += 15;
-    if (name === 'field-keywords' || name === 'q' || name === 'query' || name === 'search_query' || name === 'k') score += 12;
+    if (/search[-_]?(?:box|text|input|field|bar)/.test(id) || /search[-_]?(?:box|text|input|field|bar)/.test(name)) score += 12;
+    if (/^(?:q|query|k|s|search|search_query|keyword|keywords)$/.test(name) || /keywords?/.test(name)) score += 12;
     if (/search/.test(placeholder)) score += 9;
     if (/search/.test(aria) || /search/.test(title)) score += 8;
     if (/search/.test(id) || /search/.test(name)) score += 7;
@@ -2080,7 +2132,7 @@ export function findSearchControls(elements: InteractiveElementInfo[]): {
     if (UNSAFE_ECOMMERCE_ACTION_RE.test(combined)) continue;
 
     let score = 0;
-    if (id === 'nav-search-submit-button' || id.includes('search-submit')) score += 15;
+    if (/search[-_]?(?:submit|btn|button|go)/.test(id)) score += 14;
     if (/search/.test(id) && (type === 'submit' || type === 'image' || tag === 'button')) score += 10;
     if (text === 'go' && (type === 'submit' || id.includes('search'))) score += 12;
     if (/^(search|go|find)$/.test(text) || /^(search|go|submit search)$/.test(aria)) score += 10;
@@ -2243,6 +2295,88 @@ export function matchProductsToTask(
   taskDescription: string,
 ): ProductListingInfo[] {
   return rankProductsForTask(listings, taskDescription).matches.map((m) => m.product);
+}
+
+/**
+ * Verifies product-discovery claims directly against observed DOM listings (names, prices,
+ * and requested budget cap) so completion is never accepted on unsupported model statements.
+ */
+export function verifyProductDiscoveryEvidence(params: {
+  taskDescription: string;
+  listings: ProductListingInfo[];
+  pageContextText?: string;
+}): {
+  verified: boolean;
+  summary: string;
+  matchedCount: number;
+  pricedCount: number;
+  withinBudgetCount: number;
+  maxPrice: number | null;
+  topMatchesSummary: string | null;
+} {
+  const { taskDescription, listings, pageContextText } = params;
+  const budget = extractBudgetConstraint(taskDescription);
+  if (!listings.length) {
+    return {
+      verified: false,
+      summary: 'No visible product listings were detected on the current page to verify the requested products.',
+      matchedCount: 0,
+      pricedCount: 0,
+      withinBudgetCount: 0,
+      maxPrice: budget.maxPrice,
+      topMatchesSummary: null,
+    };
+  }
+
+  const ranked = rankProductsForTask(listings, taskDescription, pageContextText);
+  const priced = ranked.matches.filter((m) => m.numericPrice !== null && m.product.title.trim().length >= 3);
+  const withinBudget = budget.maxPrice !== null ? priced.filter((m) => m.withinBudget) : priced;
+
+  if (ranked.matches.length === 0) {
+    return {
+      verified: false,
+      summary:
+        budget.maxPrice !== null
+          ? `No visible products matched the requested topic and budget cap (<= ${budget.maxPrice}).`
+          : 'No visible products matched the requested search topic.',
+      matchedCount: 0,
+      pricedCount: priced.length,
+      withinBudgetCount: 0,
+      maxPrice: budget.maxPrice,
+      topMatchesSummary: null,
+    };
+  }
+
+  if (budget.maxPrice !== null && withinBudget.length === 0) {
+    return {
+      verified: false,
+      summary: `Visible matching products did not include verified prices at or below ${budget.maxPrice}.`,
+      matchedCount: ranked.matches.length,
+      pricedCount: priced.length,
+      withinBudgetCount: 0,
+      maxPrice: budget.maxPrice,
+      topMatchesSummary: null,
+    };
+  }
+
+  const usable = budget.maxPrice !== null ? withinBudget : priced.length > 0 ? priced : ranked.matches;
+  const topMatchesSummary = usable
+    .slice(0, 4)
+    .map((m) => `${m.product.title.slice(0, 65)}${m.product.price ? ` (${m.product.price})` : ''}`)
+    .join('; ');
+
+  return {
+    verified: usable.length > 0,
+    summary:
+      budget.maxPrice !== null
+        ? `Verified ${withinBudget.length} visible product(s) with names and prices <= ${budget.maxPrice}: ${topMatchesSummary}.`
+        : `Verified ${usable.length} visible matching product(s): ${topMatchesSummary}.`,
+    matchedCount: ranked.matches.length,
+    pricedCount: priced.length,
+    withinBudgetCount: withinBudget.length,
+    maxPrice: budget.maxPrice,
+    topMatchesSummary,
+  };
 }
 
 export function isInfoExtractionTaskDescription(taskDescription: string): boolean {
@@ -3506,8 +3640,8 @@ const DOMAIN_PROFILES: DomainProfile[] = [
   },
   {
     label: 'E-Commerce / Retail Marketplace',
-    urlPatterns: [/\bamazon\./i, /\bflipkart\./i, /\bmyntra\./i, /\bebay\./i, /\bwalmart\./i, /\betsy\./i, /\bshopify\./i, /\bshop\./i, /\bstore\./i],
-    contentPatterns: [/\badd to cart\b/i, /\bshopping cart\b/i, /\bbuy now\b/i, /\bdeals\b/i, /\bbest sellers\b/i, /\bcheckout\b/i, /\bproduct\b/i, /\bprime\b/i, /\border\b/i],
+    urlPatterns: [/\bshop\./i, /\bstore\./i, /\bmart\./i, /\bmall\./i, /\bmarket(?:place)?\b/i, /\bretail\b/i, /\bcommerce\b/i, /\bcart\b/i],
+    contentPatterns: [/\badd to cart\b/i, /\bshopping cart\b/i, /\bbuy now\b/i, /\bdeals\b/i, /\bbest sellers\b/i, /\bcheckout\b/i, /\bproduct\b/i, /\border\b/i],
     taskPatterns: [/\badd to cart\b/i, /\bshopping cart\b/i, /\bbuy a\b/i, /\border a\b/i, /\bpurchase\b/i, /\bcheckout\b/i, /\bcompare prices\b/i, /\bproduct listing\b/i],
   },
   {
@@ -3661,7 +3795,7 @@ export async function evaluateExperimentHeuristics(params: {
   const actionDigest = experiment.actions
     .map(
       (a) =>
-        `#${a.actionNumber} [${a.actionType}] source=${a.decisionSource || 'unspecified'} target="${a.targetElement}" status=${a.status} err="${a.errorDetails || ''}" obs="${a.observation || ''}" url="${a.pageUrl || ''}"`,
+        `#${a.actionNumber} [${a.actionType}] source=${a.decisionSource || 'unspecified'} target="${a.targetElement.slice(0, 80)}" status=${a.status}${a.errorDetails ? ` err="${a.errorDetails.slice(0, 120)}"` : ''} obs="${(a.observation || '').slice(0, 200)}" url="${a.pageUrl || ''}"`,
     )
     .join('\n');
 
@@ -3735,7 +3869,7 @@ export async function evaluateExperimentHeuristics(params: {
       HEURISTICS.map((h) => `${h.id}. ${h.name}`).join('\n'),
       '',
       'STEP 1 — TASK-DOMAIN MISMATCH & ACCESS RESTRICTION CHECK (MANDATORY BEFORE SCORING):',
-      'Determine whether the assigned task actually belongs on the target website (e.g., an AI Innovation Summit registration task on Amazon.in is a Task-Website Mismatch because Amazon is an e-commerce retail site, NOT an event registration portal).',
+      'Determine whether the assigned task actually belongs on the target website (e.g., an event registration task on an e-commerce retail site is a Task-Website Mismatch because a retail store is NOT an event registration portal).',
       '- If a Task-Website Mismatch exists: set taskWebsiteMismatch.detected=true with clear reason & evidence.',
       '- Do NOT classify access restrictions (CAPTCHA/bot protection, Site Maintenance/downtime pages, WAF/geo-blocks, HTTP 403/429/5xx errors, or empty/inaccessible pages) as Nielsen heuristic violations.',
       '- Do NOT classify missing unrelated task workflows or inability to complete an unrelated task as Nielsen heuristic violations (mark classification="task_website_mismatch" with severity=0 if noted at all, or omit from issues).',

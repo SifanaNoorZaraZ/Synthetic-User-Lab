@@ -300,6 +300,37 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
             </div>
           </div>
 
+          {(liveProgress && (
+            (liveProgress.cumulativeGeminiPromptPrepMs ?? 0) > 0 ||
+            (liveProgress.cumulativeGeminiNetworkMs ?? 0) > 0 ||
+            (liveProgress.cumulativeLocatorDetectionMs ?? 0) > 0 ||
+            (liveProgress.cumulativeBrowserInteractionMs ?? 0) > 0 ||
+            (liveProgress.cumulativeScreenshotCaptureMs ?? 0) > 0 ||
+            liveProgress.heuristicEvaluationDurationMs != null
+          )) && (
+            <p className="text-[11px] text-[#7d6554] font-mono tabular-nums flex flex-wrap gap-x-4 gap-y-0.5 pt-1.5 border-t border-[#f3eadf]">
+              {(liveProgress.cumulativeGeminiNetworkMs ?? 0) > 0 && (
+                <span>
+                  Gemini: prep {liveProgress.cumulativeGeminiPromptPrepMs ?? 0}ms · net {formatDuration(liveProgress.cumulativeGeminiNetworkMs ?? 0)} · parse {liveProgress.cumulativeGeminiParseMs ?? 0}ms · validate {liveProgress.cumulativeActionValidationMs ?? 0}ms
+                  {liveProgress.promptCharsLast ? ` (${liveProgress.promptCharsLast}ch)` : ''}
+                </span>
+              )}
+              {((liveProgress.cumulativeLocatorDetectionMs ?? 0) > 0 || (liveProgress.cumulativeBrowserInteractionMs ?? 0) > 0) && (
+                <span>
+                  Action: locate {liveProgress.cumulativeLocatorDetectionMs ?? 0}ms · interact {formatDuration(liveProgress.cumulativeBrowserInteractionMs ?? 0)} · ready {formatDuration(liveProgress.cumulativePostActionReadinessMs ?? 0)}
+                </span>
+              )}
+              {(liveProgress.cumulativeScreenshotCaptureMs ?? 0) > 0 && (
+                <span>Shot: {formatDuration(liveProgress.cumulativeScreenshotCaptureMs ?? 0)}</span>
+              )}
+              {((liveProgress.cumulativeEvidenceVerificationMs ?? 0) > 0 || liveProgress.heuristicEvaluationDurationMs != null) && (
+                <span>
+                  Verify: evidence {liveProgress.cumulativeEvidenceVerificationMs ?? 0}ms · heuristic {formatDuration(liveProgress.heuristicEvaluationDurationMs ?? 0)}
+                </span>
+              )}
+            </p>
+          )}
+
           {(liveProgress?.lastPhaseMessage && isRunning) || (liveProgress && ((liveProgress.dnsCacheHits ?? 0) > 0 || (liveProgress.blockedSubresourcesCount ?? 0) > 0 || (liveProgress.jsErrorsCount ?? 0) > 0 || (liveProgress.staleElementRetries ?? 0) > 0)) ? (
             <p className="text-[11px] text-[#6f5646] flex flex-wrap gap-x-4 gap-y-0.5">
               {liveProgress?.lastPhaseMessage && isRunning && <span>{liveProgress.lastPhaseMessage}</span>}

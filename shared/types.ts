@@ -207,6 +207,28 @@ export interface LiveExecutionProgress {
   dnsCacheHits?: number;
   jsErrorsCount?: number;
   staleElementRetries?: number;
+  // Granular non-overlapping phase breakdown (optional for backward compatibility)
+  geminiPromptPrepDurationMs?: number | null;
+  geminiNetworkDurationMs?: number | null;
+  geminiParseDurationMs?: number | null;
+  actionValidationDurationMs?: number | null;
+  locatorDetectionDurationMs?: number | null;
+  browserInteractionDurationMs?: number | null;
+  postActionReadinessDurationMs?: number | null;
+  screenshotCaptureDurationMs?: number | null;
+  evidenceVerificationDurationMs?: number | null;
+  heuristicEvaluationDurationMs?: number | null;
+  cumulativeGeminiPromptPrepMs?: number;
+  cumulativeGeminiNetworkMs?: number;
+  cumulativeGeminiParseMs?: number;
+  cumulativeActionValidationMs?: number;
+  cumulativeLocatorDetectionMs?: number;
+  cumulativeBrowserInteractionMs?: number;
+  cumulativePostActionReadinessMs?: number;
+  cumulativeScreenshotCaptureMs?: number;
+  cumulativeEvidenceVerificationMs?: number;
+  promptCharsLast?: number | null;
+  memoryRssMb?: number | null;
 }
 
 export interface ExecutionTrace {
