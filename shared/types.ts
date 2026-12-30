@@ -150,6 +150,21 @@ export type GeminiApiStatus =
   | 'error'
   | 'not_called';
 
+export interface GeminiAttemptRecord {
+  attempt: number;
+  model: string;
+  stage: 'action' | 'evaluation';
+  status: GeminiApiStatus;
+  httpStatus: number | null;
+  latencyMs: number;
+  networkLatencyMs: number | null;
+  parseMs: number | null;
+  retryDelayAfterMs: number | null;
+  error: string | null;
+  timestamp: string;
+  errorSource: 'upstream' | 'application' | 'network' | 'auth' | 'quota' | 'cancelled' | 'none';
+}
+
 export type TaskIntentKind =
   | 'product_comparison'
   | 'product_browsing'
@@ -211,6 +226,7 @@ export interface LiveExecutionProgress {
   geminiPromptPrepDurationMs?: number | null;
   geminiNetworkDurationMs?: number | null;
   geminiParseDurationMs?: number | null;
+  geminiRetryDelayDurationMs?: number | null;
   actionValidationDurationMs?: number | null;
   locatorDetectionDurationMs?: number | null;
   browserInteractionDurationMs?: number | null;
@@ -221,6 +237,7 @@ export interface LiveExecutionProgress {
   cumulativeGeminiPromptPrepMs?: number;
   cumulativeGeminiNetworkMs?: number;
   cumulativeGeminiParseMs?: number;
+  cumulativeGeminiRetryDelayMs?: number;
   cumulativeActionValidationMs?: number;
   cumulativeLocatorDetectionMs?: number;
   cumulativeBrowserInteractionMs?: number;
@@ -234,6 +251,11 @@ export interface LiveExecutionProgress {
 export interface ExecutionTrace {
   geminiConfigured: boolean;
   geminiModel: string;
+  primaryModel?: string | null;
+  modelSwitched?: boolean;
+  modelSwitchReason?: string | null;
+  apiAttempts?: GeminiAttemptRecord[];
+  taskConstraintsSummary?: string | null;
   geminiCallsAttempted: number;
   geminiCallsSucceeded: number;
   geminiActionDecisions: number;

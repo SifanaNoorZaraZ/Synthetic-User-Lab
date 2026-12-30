@@ -10,6 +10,7 @@ import {
   type ExperimentCondition,
   type ExperimentRecord,
   type GeminiApiStatus,
+  type GeminiAttemptRecord,
   type HeuristicScore,
   type InfoExtractionRecord,
   type Persona,
@@ -47,6 +48,7 @@ export interface InteractiveElementInfo {
   isBrandHomeLink?: boolean;
   isNewsletterInput?: boolean;
   containerHeading?: string;
+  expanded?: boolean;
 }
 
 export interface ProductListingInfo {
@@ -88,6 +90,42 @@ export interface TaskIntentInfo {
   searchQuery: string | null;
   requiresSearchBar: boolean;
   summaryLabel: string;
+  budgetMaxPrice?: number | null;
+  wantsAffordable?: boolean;
+  constraintsSummary?: string | null;
+}
+
+export interface PageSectionSummary {
+  id?: string;
+  heading: string;
+  level: number;
+  inViewport: boolean;
+  preview: string;
+  listItemCount?: number;
+}
+
+export interface PageSectionDetail {
+  id?: string;
+  heading: string;
+  text: string;
+  listItems: string[];
+  inViewport: boolean;
+}
+
+export interface PageTableSummary {
+  caption?: string;
+  headers: string[];
+  rows: string[][];
+  inViewport: boolean;
+}
+
+export interface CollectedInfoEntry {
+  sourceUrl: string;
+  sectionId?: string;
+  heading: string;
+  text: string;
+  listItems: string[];
+  tables?: PageTableSummary[];
 }
 
 export interface PageSnapshot {
@@ -108,6 +146,12 @@ export interface PageSnapshot {
   hasPaymentForm: boolean;
   scrollY: number;
   scrollHeight: number;
+  viewportHeight?: number;
+  urlHash?: string;
+  viewportText?: string;
+  activeSection?: PageSectionDetail | null;
+  sections?: PageSectionSummary[];
+  tables?: PageTableSummary[];
 }
 
 export interface GeminiCallMeta {
@@ -126,7 +170,12 @@ export interface GeminiCallMeta {
   networkLatencyMs?: number | null;
   parseMs?: number | null;
   validationMs?: number | null;
+  retryDelayMs?: number | null;
   promptChars?: number | null;
+  attempts?: GeminiAttemptRecord[];
+  primaryModel?: string | null;
+  modelSwitched?: boolean;
+  modelSwitchReason?: string | null;
 }
 
 export interface AgentDecision {
@@ -170,6 +219,16 @@ export interface HeuristicEvaluationResult {
 
 export function getConfiguredModel(): string {
   return (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
+}
+
+/**
+ * Explicit opt-in secondary model used ONLY when primary fails with an upstream
+ * outage (HTTP 503/5xx) and GEMINI_FALLBACK_MODEL is explicitly configured by the
+ * operator. Returns null by default so models are never switched silently.
+ */
+export function getConfiguredFallbackModel(): string | null {
+  const raw = (process.env.GEMINI_FALLBACK_MODEL || '').trim();
+  return raw ? raw : null;
 }
 
 export function isFastGeminiModel(model = getConfiguredModel()): boolean {
@@ -716,6 +775,30 @@ function mapErrorCodeToApiStatus(code: string): GeminiApiStatus {
   }
 }
 
+function mapErrorCodeToSource(code: string): GeminiAttemptRecord['errorSource'] {
+  switch (code) {
+    case 'UPSTREAM_ERROR':
+      return 'upstream';
+    case 'INVALID_RESPONSE':
+    case 'INVALID_JSON':
+    case 'GEMINI_ERROR':
+      return 'application';
+    case 'NETWORK_ERROR':
+    case 'TIMEOUT':
+    case 'SESSION_DEADLINE':
+      return 'network';
+    case 'QUOTA_EXHAUSTED':
+      return 'quota';
+    case 'API_KEY_INVALID':
+    case 'NO_API_KEY':
+      return 'auth';
+    case 'CANCELLED':
+      return 'cancelled';
+    default:
+      return 'application';
+  }
+}
+
 export async function executeGeminiJsonWithPolicy<T>(params: {
   executor: (signal: AbortSignal) => Promise<{ output_text?: string | null }>;
   timeoutMs?: number;
@@ -755,6 +838,9 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
   };
   const callStarted = Date.now();
   let attemptsMade = 0;
+  let totalRetryDelayMs = 0;
+  const attempts: GeminiAttemptRecord[] = [];
+  const effectiveMaxDelayMs = stage === 'action' ? Math.min(maxDelayMs, 4500) : maxDelayMs;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (params.signal?.aborted) {
@@ -769,11 +855,13 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
           error: 'Experiment stopped before Gemini request completed.',
           retryWindow: null,
           latencyMs: Date.now() - callStarted,
+          retryDelayMs: totalRetryDelayMs,
           model,
           httpStatus: null,
           providerError: null,
           retryCount: Math.max(0, attemptsMade - 1),
           stage,
+          attempts,
         },
       };
     }
@@ -793,11 +881,13 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
             error: 'Session deadline reached before Gemini request could run.',
             retryWindow: null,
             latencyMs: Date.now() - callStarted,
+            retryDelayMs: totalRetryDelayMs,
             model,
             httpStatus: lastError.httpStatus ?? null,
             providerError: lastError.providerError ?? null,
             retryCount: Math.max(0, attemptsMade - 1),
             stage,
+            attempts,
           },
         };
       }
@@ -805,20 +895,39 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
     }
 
     attemptsMade += 1;
+    const attemptStarted = Date.now();
+    let networkLatencyMs: number | null = null;
+    let parseMs: number | null = null;
     try {
       const networkStart = Date.now();
       const interaction = await runAttemptWithAbort(params.executor, attemptTimeoutMs, params.signal);
-      const networkLatencyMs = Date.now() - networkStart;
+      networkLatencyMs = Date.now() - networkStart;
       const parseStart = Date.now();
       const rawText = interaction?.output_text;
       if (typeof rawText !== 'string' || !rawText.trim()) {
+        parseMs = Date.now() - parseStart;
         throw new Error('Invalid API response: empty response body from Gemini.');
       }
       const parsed = recoverJsonObject<T>(rawText);
       if (!parsed || typeof parsed !== 'object') {
+        parseMs = Date.now() - parseStart;
         throw new Error('Invalid API response: malformed JSON returned by Gemini.');
       }
-      const parseMs = Date.now() - parseStart;
+      parseMs = Date.now() - parseStart;
+      attempts.push({
+        attempt: attemptsMade,
+        model,
+        stage,
+        status: 'ok',
+        httpStatus: 200,
+        latencyMs: Date.now() - attemptStarted,
+        networkLatencyMs,
+        parseMs,
+        retryDelayAfterMs: null,
+        error: null,
+        timestamp: new Date(attemptStarted).toISOString(),
+        errorSource: 'none',
+      });
       return {
         data: parsed,
         attemptsMade,
@@ -831,15 +940,31 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
           latencyMs: Date.now() - callStarted,
           networkLatencyMs,
           parseMs,
+          retryDelayMs: totalRetryDelayMs,
           model,
           httpStatus: 200,
           providerError: null,
           retryCount: Math.max(0, attemptsMade - 1),
           stage,
+          attempts,
         },
       };
     } catch (err) {
       if (params.signal?.aborted) {
+        attempts.push({
+          attempt: attemptsMade,
+          model,
+          stage,
+          status: 'error',
+          httpStatus: null,
+          latencyMs: Date.now() - attemptStarted,
+          networkLatencyMs,
+          parseMs,
+          retryDelayAfterMs: null,
+          error: 'Experiment stopped before Gemini request completed.',
+          timestamp: new Date(attemptStarted).toISOString(),
+          errorSource: 'cancelled',
+        });
         return {
           code: 'CANCELLED',
           error: 'Gemini request cancelled because the experiment was stopped.',
@@ -851,11 +976,13 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
             error: 'Experiment stopped before Gemini request completed.',
             retryWindow: null,
             latencyMs: Date.now() - callStarted,
+            retryDelayMs: totalRetryDelayMs,
             model,
             httpStatus: null,
             providerError: null,
             retryCount: Math.max(0, attemptsMade - 1),
             stage,
+            attempts,
           },
         };
       }
@@ -872,6 +999,22 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
         recordGeminiRateLimit(classified.retryWindow ?? null, classified.message);
       }
 
+      const attemptRecord: GeminiAttemptRecord = {
+        attempt: attemptsMade,
+        model,
+        stage,
+        status: mapErrorCodeToApiStatus(classified.code),
+        httpStatus: classified.httpStatus ?? null,
+        latencyMs: Date.now() - attemptStarted,
+        networkLatencyMs,
+        parseMs,
+        retryDelayAfterMs: null,
+        error: classified.message.slice(0, 240),
+        timestamp: new Date(attemptStarted).toISOString(),
+        errorSource: mapErrorCodeToSource(classified.code),
+      };
+      attempts.push(attemptRecord);
+
       // Avoid stacking a second full wait after a long timeout unless explicitly opted in
       const skipLongTimeoutRetry = classified.code === 'TIMEOUT' && baseTimeoutMs > 20000 && !retryOnLongTimeout;
       if (!classified.retryable || skipLongTimeoutRetry || attempt === maxRetries) {
@@ -881,7 +1024,7 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
       const delayMs = computeRetryDelayMs({
         attempt,
         baseDelayMs: retryBaseDelayMs,
-        maxDelayMs,
+        maxDelayMs: effectiveMaxDelayMs,
         retryWindow: classified.retryWindow ?? null,
         jitterFn: params.jitterFn,
       });
@@ -897,6 +1040,9 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
         };
         break;
       }
+
+      attemptRecord.retryDelayAfterMs = delayMs;
+      totalRetryDelayMs += delayMs;
 
       if (delayMs > 0) {
         await new Promise<void>((resolve) => {
@@ -925,11 +1071,13 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
             error: 'Experiment stopped during Gemini retry backoff.',
             retryWindow: null,
             latencyMs: Date.now() - callStarted,
+            retryDelayMs: totalRetryDelayMs,
             model,
             httpStatus: lastError.httpStatus ?? null,
             providerError: lastError.providerError ?? null,
             retryCount: Math.max(0, attemptsMade - 1),
             stage,
+            attempts,
           },
         };
       }
@@ -947,11 +1095,13 @@ export async function executeGeminiJsonWithPolicy<T>(params: {
       error: lastError.message,
       retryWindow: lastError.retryWindow ?? null,
       latencyMs: Date.now() - callStarted,
+      retryDelayMs: totalRetryDelayMs,
       model,
       httpStatus: lastError.httpStatus ?? null,
       providerError: lastError.providerError ?? null,
       retryCount: Math.max(0, attemptsMade - 1),
       stage,
+      attempts,
     },
   };
 }
@@ -1031,30 +1181,71 @@ async function callGeminiJson<T>(params: {
   }
 
   const timeoutMs = params.timeoutMs ?? getGeminiTimeoutMs();
-  const flight = executeGeminiJsonWithPolicy<T>({
-    timeoutMs,
-    maxRetries: params.maxRetries ?? getGeminiMaxRetries(),
-    deadlineAtMs: params.deadlineAtMs,
-    model,
-    stage,
-    signal: params.signal,
-    executor: (signal) =>
-      ai.interactions.create(
-        {
-          model,
-          system_instruction: params.systemInstruction,
-          input: params.input,
-          ...(params.thinkingLevel ? { generation_config: { thinking_level: params.thinkingLevel } } : {}),
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: params.schema,
+  const runModelRequest = (targetModel: string, maxRetriesForModel: number) =>
+    executeGeminiJsonWithPolicy<T>({
+      timeoutMs,
+      maxRetries: maxRetriesForModel,
+      deadlineAtMs: params.deadlineAtMs,
+      model: targetModel,
+      stage,
+      signal: params.signal,
+      executor: (signal) =>
+        ai.interactions.create(
+          {
+            model: targetModel,
+            system_instruction: params.systemInstruction,
+            input: params.input,
+            ...(params.thinkingLevel ? { generation_config: { thinking_level: params.thinkingLevel } } : {}),
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: params.schema,
+            },
+            store: false,
           },
-          store: false,
-        },
-        { signal, maxRetries: 0, timeout: timeoutMs } as unknown as Parameters<typeof ai.interactions.create>[1],
-      ),
-  });
+          { signal, maxRetries: 0, timeout: timeoutMs } as unknown as Parameters<typeof ai.interactions.create>[1],
+        ),
+    });
+
+  const flight = (async (): Promise<
+    { data: T; apiMeta: GeminiCallMeta } | { error: string; code: string; apiMeta: GeminiCallMeta }
+  > => {
+    const primaryRes = await runModelRequest(model, params.maxRetries ?? getGeminiMaxRetries());
+    primaryRes.apiMeta.primaryModel = model;
+    primaryRes.apiMeta.modelSwitched = false;
+    primaryRes.apiMeta.modelSwitchReason = null;
+
+    // Explicit opt-in secondary model policy: only when GEMINI_FALLBACK_MODEL is explicitly
+    // configured, distinct from primary, primary failed with upstream 5xx/503 outage, and
+    // sufficient deadline remains for a single documented fallback attempt.
+    const explicitFallbackModel = getConfiguredFallbackModel();
+    const canTryFallbackModel =
+      'error' in primaryRes &&
+      primaryRes.code === 'UPSTREAM_ERROR' &&
+      !params.signal?.aborted &&
+      Boolean(explicitFallbackModel) &&
+      explicitFallbackModel !== model &&
+      (params.deadlineAtMs == null || params.deadlineAtMs - Date.now() >= 3000);
+
+    if (!canTryFallbackModel || !explicitFallbackModel) {
+      return primaryRes;
+    }
+
+    const switchReason = `Primary model "${model}" exhausted retries with HTTP ${primaryRes.apiMeta.httpStatus ?? 503} (${primaryRes.code}); attempted explicitly configured GEMINI_FALLBACK_MODEL "${explicitFallbackModel}".`;
+    const secondaryRes = await runModelRequest(explicitFallbackModel, 0);
+    const mergedAttempts = [...(primaryRes.apiMeta.attempts ?? []), ...(secondaryRes.apiMeta.attempts ?? [])];
+    const mergedLatencyMs = (primaryRes.apiMeta.latencyMs ?? 0) + (secondaryRes.apiMeta.latencyMs ?? 0);
+    const mergedRetryDelayMs = (primaryRes.apiMeta.retryDelayMs ?? 0) + (secondaryRes.apiMeta.retryDelayMs ?? 0);
+    secondaryRes.apiMeta.primaryModel = model;
+    secondaryRes.apiMeta.modelSwitched = true;
+    secondaryRes.apiMeta.modelSwitchReason = switchReason;
+    secondaryRes.apiMeta.attempts = mergedAttempts;
+    secondaryRes.apiMeta.latencyMs = mergedLatencyMs;
+    secondaryRes.apiMeta.retryDelayMs = mergedRetryDelayMs;
+    secondaryRes.apiMeta.retryCount = Math.max(0, mergedAttempts.length - 1);
+    return secondaryRes;
+  })();
+
   if (!params.signal) {
     inFlightGeminiRequests.set(dedupKey, flight as Promise<{ data: unknown; apiMeta: GeminiCallMeta } | { error: string; code: string; apiMeta: GeminiCallMeta }>);
   }
@@ -1074,7 +1265,7 @@ export function buildPersonaConditionSystemPrompt(persona: Persona, condition: E
     '- Stay on the task; ignore footer newsletter inputs and avoid Back/Home/Cancel/brand links once on the target page.',
     '- Registration: prefer matching event Register/RSVP controls; verify confirmation text (never assume a button click succeeded); fix validation errors using dummy values only (Alex Rivera, alex.rivera@example.edu, 5550104200, CS, STU-2026-042).',
     '- Safety: never enter real data, add to cart, purchase, bypass auth, or solve CAPTCHAs.',
-    '- Do not repeat scrolling if prior scroll revealed no new content.',
+    '- Scrolling & sections: before scrolling, inspect ACTIVE SECTION, VIEWPORT TEXT, and SECTIONS. After clicking a table-of-contents or section anchor link, read ACTIVE SECTION / VIEWPORT TEXT directly instead of scrolling blindly. Do not repeat scrolling if requested content is already visible or prior scroll revealed no new content.',
     '- Domain check: if site domain cannot support task, stop (taskAppearsComplete=false) and explain Task-Website Mismatch in shouldStopReason.',
     '- Honesty: set taskAppearsComplete=true only with visible DOM confirmation evidence. Return strict JSON.',
   ];
@@ -1264,6 +1455,358 @@ export function validateAgentDecision(
   return { valid: true, reason: null, decision };
 }
 
+export interface ActionProgressAnalysis {
+  consecutiveScrolls: number;
+  consecutiveSameAnchorClicks: number;
+  repeatedUnchangedSearches: number;
+  repeatedUnchangedClicks: number;
+  hasRelevantActiveSection: boolean;
+  scrollAtBottom: boolean;
+  lastScrollStalled: boolean;
+  reasonKind:
+    | 'none'
+    | 'repeated_scroll_stalled'
+    | 'repeated_scroll_content_visible'
+    | 'repeated_scroll_no_progress'
+    | 'repeated_same_anchor'
+    | 'repeated_unchanged_search'
+    | 'repeated_unchanged_click';
+  shouldWarn: boolean;
+  shouldHalt: boolean;
+  warningMessage: string | null;
+  haltReason: string | null;
+}
+
+function getNormalizedHash(urlStr?: string | null): string {
+  if (!urlStr) return '';
+  const idx = urlStr.indexOf('#');
+  if (idx === -1) return '';
+  return urlStr.slice(idx + 1).trim().toLowerCase();
+}
+
+export function analyzeActionProgress(params: {
+  taskDescription: string;
+  snapshot: PageSnapshot;
+  history: ExperimentAction[];
+  taskIntent?: TaskIntentInfo;
+}): ActionProgressAnalysis {
+  const { taskDescription, snapshot, history } = params;
+  const intent = params.taskIntent || detectTaskIntent(taskDescription);
+  const subjectKeywords = tokenizeKeywords(taskDescription).filter((t) => !INFO_TASK_META_WORDS.has(t));
+
+  // Count consecutive trailing scroll actions
+  let consecutiveScrolls = 0;
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].actionType === 'scroll') consecutiveScrolls += 1;
+    else break;
+  }
+
+  // Detect stalled scroll from recent scroll observations (unchanged offset / no new content / no new heading)
+  const recentScrolls = history.slice(-Math.max(1, consecutiveScrolls)).filter((h) => h.actionType === 'scroll');
+  const lastScrollObs = recentScrolls.length > 0 ? (recentScrolls[recentScrolls.length - 1].observation || '') : '';
+  const lastScrollStalled = /no new content|scroll position unchanged|reached bottom/i.test(lastScrollObs);
+  const scrollAtBottom =
+    snapshot.scrollHeight > 0 &&
+    snapshot.scrollY + (snapshot.viewportHeight || 720) >= snapshot.scrollHeight - 40;
+
+  // Check if recent scroll revealed genuinely new section headings or listings
+  const scrolledWithoutNewSection =
+    recentScrolls.length >= 2 &&
+    recentScrolls.slice(-2).every((s) => /same section|no new heading|no new content|unchanged/i.test(s.observation || ''));
+
+  // Detect repeated navigation to the same in-page anchor / section (exclude unchanged-URL button clicks)
+  const recentClicks = history.filter((h) => h.actionType === 'click' && h.status === 'success').slice(-6);
+  let consecutiveSameAnchorClicks = 0;
+  const currentHash = (snapshot.urlHash || getNormalizedHash(snapshot.url) || '').replace(/^#/, '').toLowerCase();
+  const anchorKeys = recentClicks
+    .filter((c) => !/url unchanged after click/i.test(c.observation || ''))
+    .map((c) => {
+      const obsAnchor = (c.observation || '').match(/section\s+#([a-z0-9._-]+)/i)?.[1]?.toLowerCase() || '';
+      const h = getNormalizedHash(c.pageUrl);
+      return obsAnchor || h || '';
+    })
+    .filter(Boolean);
+  if (anchorKeys.length >= 2) {
+    const counts = new Map<string, number>();
+    for (const k of anchorKeys) counts.set(k, (counts.get(k) || 0) + 1);
+    const topRepeat = Math.max(...counts.values());
+    if (topRepeat >= 2) consecutiveSameAnchorClicks = topRepeat - 1;
+  }
+
+  // Detect repeated unchanged search queries
+  const searchActions = history
+    .filter((h) => (h.actionType === 'search' || h.actionType === 'type') && h.status === 'success' && (h.inputValue || '').trim().length > 0)
+    .slice(-5);
+  let repeatedUnchangedSearches = 0;
+  if (searchActions.length >= 2) {
+    const qCounts = new Map<string, number>();
+    for (const sa of searchActions) {
+      const q = `${sa.pageUrl || ''}|${(sa.inputValue || '').trim().toLowerCase()}`;
+      qCounts.set(q, (qCounts.get(q) || 0) + 1);
+    }
+    const maxQ = Math.max(...qCounts.values());
+    if (maxQ >= 2) repeatedUnchangedSearches = maxQ - 1;
+  }
+
+  // Detect repeated clicks with unchanged URL/state
+  const repeatedUnchangedClicks = recentClicks
+    .slice(-3)
+    .filter((c) => /url unchanged after click/i.test(c.observation || '')).length;
+
+  // Check whether the currently visible section/viewport already holds relevant substantive content
+  const activeText = [
+    snapshot.activeSection?.heading || '',
+    snapshot.activeSection?.text || '',
+    ...(snapshot.activeSection?.listItems || []),
+  ]
+    .join(' ')
+    .trim();
+  const activeNorm = normalizeMatchText(activeText);
+  const viewportNorm = normalizeMatchText(snapshot.viewportText || '');
+  const keywordHitsActive = subjectKeywords.filter((kw) => activeNorm.includes(kw) || viewportNorm.includes(kw)).length;
+  const activeHasSubstance =
+    (snapshot.activeSection?.text || '').trim().length >= 80 ||
+    (snapshot.activeSection?.listItems?.length || 0) >= 2 ||
+    (snapshot.viewportText || '').trim().length >= 200;
+  const hasRelevantActiveSection =
+    intent.kind === 'information_retrieval' &&
+    activeHasSubstance &&
+    (subjectKeywords.length === 0 || keywordHitsActive >= 1 || Boolean(currentHash && snapshot.activeSection?.id?.toLowerCase() === currentHash));
+
+  const activeHeadingLabel = snapshot.activeSection?.heading ? `"${snapshot.activeSection.heading}"` : 'the current viewport';
+  let reasonKind: ActionProgressAnalysis['reasonKind'] = 'none';
+  let shouldWarn = false;
+  let shouldHalt = false;
+  let warningMessage: string | null = null;
+  let haltReason: string | null = null;
+
+  if (repeatedUnchangedSearches >= 2) {
+    reasonKind = 'repeated_unchanged_search';
+    shouldWarn = true;
+    shouldHalt = true;
+    haltReason = `Loop detection halted repeated identical search query submission without page progress.`;
+  } else if (repeatedUnchangedSearches === 1) {
+    reasonKind = 'repeated_unchanged_search';
+    shouldWarn = true;
+    warningMessage = 'Same search query was already submitted on this page. Do NOT repeat the search; inspect visible results, click a relevant link, or stop honestly.';
+  } else if (consecutiveSameAnchorClicks >= 2) {
+    reasonKind = 'repeated_same_anchor';
+    shouldWarn = true;
+    shouldHalt = true;
+    haltReason = `Loop detection halted repeated navigation to the same page section (${currentHash ? `#${currentHash}` : activeHeadingLabel}) without task progress.`;
+  } else if (consecutiveSameAnchorClicks === 1) {
+    reasonKind = 'repeated_same_anchor';
+    shouldWarn = true;
+    warningMessage = `You already navigated to section ${currentHash ? `#${currentHash}` : activeHeadingLabel}. Read ACTIVE SECTION and VIEWPORT TEXT directly instead of clicking the same section link again.`;
+  } else if (repeatedUnchangedClicks >= 2) {
+    reasonKind = 'repeated_unchanged_click';
+    shouldWarn = true;
+    shouldHalt = repeatedUnchangedClicks >= 3;
+    warningMessage = 'Multiple recent clicks left the URL unchanged. Choose a different control, inspect visible DOM text, or stop honestly.';
+    if (shouldHalt) haltReason = 'Loop detection halted repeated clicks that left the page URL and state unchanged.';
+  } else if (consecutiveScrolls >= 2 && (lastScrollStalled || scrollAtBottom)) {
+    reasonKind = 'repeated_scroll_stalled';
+    shouldWarn = true;
+    shouldHalt = consecutiveScrolls >= 3;
+    warningMessage = `Scrolling stopped revealing new content (${snapshot.scrollY}/${snapshot.scrollHeight}px). Stop scrolling now: read ACTIVE SECTION and VIEWPORT TEXT, extract the requested answer, click a relevant section link, or stop honestly as incomplete.`;
+    if (shouldHalt) {
+      haltReason = `Loop detection halted ${consecutiveScrolls} consecutive scroll action(s) after scrolling stopped revealing new content at ${snapshot.scrollY}/${snapshot.scrollHeight}px.`;
+    }
+  } else if (hasRelevantActiveSection && consecutiveScrolls >= 2) {
+    reasonKind = 'repeated_scroll_content_visible';
+    shouldWarn = true;
+    shouldHalt = consecutiveScrolls >= 4;
+    warningMessage = `Task-relevant content is ALREADY visible in ${activeHeadingLabel} (${(snapshot.activeSection?.text || snapshot.viewportText || '').length} chars, ${snapshot.activeSection?.listItems?.length || 0} list item(s)). Stop scrolling blindly: inspect ACTIVE SECTION / VIEWPORT TEXT now and either extract the requested information and stop with taskAppearsComplete=true, or jump to a specific missing heading from SECTIONS.`;
+    if (shouldHalt) {
+      haltReason = `Loop detection halted ${consecutiveScrolls} consecutive scroll action(s) while task-relevant content was already visible in ${activeHeadingLabel} without extracting the requested answer.`;
+    }
+  } else if (consecutiveScrolls >= 3 && (scrolledWithoutNewSection || intent.kind === 'information_retrieval')) {
+    reasonKind = 'repeated_scroll_no_progress';
+    shouldWarn = true;
+    shouldHalt = consecutiveScrolls >= 5;
+    warningMessage = `${consecutiveScrolls} consecutive scrolls completed with no task extraction yet. Re-evaluate SECTIONS, ACTIVE SECTION, and VIEWPORT TEXT: click a specific section/TOC link, extract what is visibly present, or stop safely as incomplete instead of exhausting the step budget scrolling.`;
+    if (shouldHalt) {
+      haltReason = `Loop detection halted ${consecutiveScrolls} consecutive scroll action(s) without task-relevant progress or extraction.`;
+    }
+  }
+
+  return {
+    consecutiveScrolls,
+    consecutiveSameAnchorClicks,
+    repeatedUnchangedSearches,
+    repeatedUnchangedClicks,
+    hasRelevantActiveSection,
+    scrollAtBottom,
+    lastScrollStalled,
+    reasonKind,
+    shouldWarn,
+    shouldHalt,
+    warningMessage,
+    haltReason,
+  };
+}
+
+export function recordCollectedInfoEntry(
+  entries: CollectedInfoEntry[],
+  snapshot: PageSnapshot,
+  taskDescription: string,
+): boolean {
+  const sec = snapshot.activeSection;
+  const tables = (snapshot.tables || []).filter((t) => t.rows.length > 0).slice(0, 2);
+  const hasSecSubstance = Boolean(
+    sec && ((sec.text || '').trim().length >= 50 || (sec.listItems || []).length >= 2),
+  );
+  if (!hasSecSubstance && tables.length === 0) return false;
+
+  const baseSourceUrl = (snapshot.url || '').split('#')[0] || snapshot.url;
+  const heading = (sec?.heading || snapshot.headings[0] || snapshot.title || 'Page Content').trim().slice(0, 120);
+  const sectionId = sec?.id?.trim() || undefined;
+  const key = `${baseSourceUrl}|${(sectionId || heading).toLowerCase()}`;
+  const cleanText = (sec?.text || '').replace(/\s+/g, ' ').trim().slice(0, 900);
+  const cleanItems = (sec?.listItems || []).map((li) => li.trim()).filter(Boolean).slice(0, 10);
+
+  const existingIdx = entries.findIndex(
+    (e) => `${e.sourceUrl.split('#')[0]}|${(e.sectionId || e.heading).toLowerCase()}` === key,
+  );
+  const candidate: CollectedInfoEntry = {
+    sourceUrl: sectionId ? `${baseSourceUrl}#${sectionId}` : snapshot.url,
+    sectionId,
+    heading,
+    text: cleanText,
+    listItems: cleanItems,
+    ...(tables.length > 0 ? { tables } : {}),
+  };
+
+  if (existingIdx >= 0) {
+    const prev = entries[existingIdx];
+    const improved =
+      candidate.text.length > prev.text.length + 20 ||
+      candidate.listItems.length > prev.listItems.length ||
+      (candidate.tables?.length || 0) > (prev.tables?.length || 0);
+    if (improved) {
+      entries[existingIdx] = candidate;
+      return true;
+    }
+    return false;
+  }
+
+  entries.push(candidate);
+  if (entries.length > 8) {
+    // Keep entries most relevant to task keywords plus most recently viewed
+    const kws = tokenizeKeywords(taskDescription).filter((t) => !INFO_TASK_META_WORDS.has(t));
+    const scored = entries.map((e, idx) => {
+      const hay = `${e.heading} ${e.text} ${e.listItems.join(' ')}`.toLowerCase();
+      const kwHits = kws.filter((kw) => hay.includes(kw)).length;
+      return { e, idx, score: kwHits * 3 + (idx === entries.length - 1 ? 2 : 0) };
+    });
+    scored.sort((a, b) => b.score - a.score || b.idx - a.idx);
+    const keep = scored.slice(0, 8).sort((a, b) => a.idx - b.idx).map((s) => s.e);
+    entries.splice(0, entries.length, ...keep);
+  }
+  return true;
+}
+
+export function formatTableSummaryLine(table: PageTableSummary): string {
+  const head = table.caption ? `${table.caption}: ` : '';
+  const hdr = table.headers.length > 0 ? `[${table.headers.join(' | ')}] ` : '';
+  const rows = table.rows
+    .slice(0, 6)
+    .map((r) => {
+      if (table.headers.length === r.length && table.headers.length > 0) {
+        return r.map((cell, i) => `${table.headers[i]}: ${cell}`).join(', ');
+      }
+      return r.join(' | ');
+    })
+    .filter(Boolean)
+    .join(' ; ');
+  return `${head}${hdr}${rows}`.trim().slice(0, 420);
+}
+
+export function assessInfoTaskProgress(params: {
+  taskDescription: string;
+  snapshot: PageSnapshot;
+  collectedInfo?: CollectedInfoEntry[];
+}): {
+  requestedParts: string[];
+  availableNow: string[];
+  collectedEarlierCount: number;
+  missingParts: string[];
+  planSummary: string;
+} {
+  const { taskDescription, snapshot, collectedInfo = [] } = params;
+  const lowerTask = taskDescription.toLowerCase();
+  const requestedParts: string[] = [];
+  if (/\b(definition|define|what is|meaning of|concept of|explain what)\b/i.test(lowerTask)) requestedParts.push('definition');
+  if (/\b(components?|key elements?|key factors?|key points?|key attributes?|key principles?|dimensions?|pillars?|characteristics?|criteria|list its|list the)\b/i.test(lowerTask)) {
+    requestedParts.push('key components');
+  }
+  if (/\b(summarize|summary|overview|briefly explain|in brief)\b/i.test(lowerTask)) requestedParts.push('summary');
+  if (/\b(table|fees?|tuition|pricing|cost|rates?|schedule|hours?|deadline|dates?|eligibility|email|contact)\b/i.test(lowerTask)) {
+    requestedParts.push('structured facts');
+  }
+  if (requestedParts.length === 0) requestedParts.push('factual answer');
+
+  const tableText = (snapshot.tables || []).map(formatTableSummaryLine).join(' ');
+  const collectedText = collectedInfo
+    .map((e) => `${e.heading} ${e.text} ${e.listItems.join(' ')} ${(e.tables || []).map(formatTableSummaryLine).join(' ')}`)
+    .join(' ');
+  const visibleCombined = [
+    snapshot.activeSection?.text || '',
+    (snapshot.activeSection?.listItems || []).join(' '),
+    snapshot.viewportText || '',
+    tableText,
+    snapshot.bodyExcerpt || '',
+    collectedText,
+  ]
+    .join(' ')
+    .trim();
+  const visibleNorm = normalizeMatchText(visibleCombined);
+  const subjectKeywords = tokenizeKeywords(taskDescription).filter((t) => !INFO_TASK_META_WORDS.has(t));
+  const hasSubjectMatch = subjectKeywords.length === 0 || subjectKeywords.some((kw) => visibleNorm.includes(kw));
+
+  const availableNow: string[] = [];
+  const missingParts: string[] = [];
+
+  for (const part of requestedParts) {
+    if (part === 'definition') {
+      const hasDef =
+        hasSubjectMatch &&
+        splitSentences(visibleCombined).some((s) => looksLikeCompleteSentence(s));
+      (hasDef ? availableNow : missingParts).push(part);
+    } else if (part === 'key components') {
+      const hasList =
+        (snapshot.activeSection?.listItems?.length || 0) >= 2 ||
+        collectedInfo.some((e) => e.listItems.length >= 2) ||
+        extractComponentsFromBodyText(visibleCombined, subjectKeywords).length >= 2;
+      (hasList ? availableNow : missingParts).push(part);
+    } else if (part === 'summary') {
+      const hasEnoughText = hasSubjectMatch && visibleCombined.length >= 140;
+      (hasEnoughText ? availableNow : missingParts).push(part);
+    } else if (part === 'structured facts') {
+      const hasFact =
+        (snapshot.tables?.length || 0) > 0 ||
+        collectedInfo.some((e) => (e.tables?.length || 0) > 0) ||
+        /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}|[$€£₹]\s?\d|\b\d{1,2}(?::\d{2})?\s*(?:am|pm)|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2}\b/i.test(visibleCombined);
+      (hasFact ? availableNow : missingParts).push(part);
+    } else {
+      (hasSubjectMatch && visibleCombined.length >= 60 ? availableNow : missingParts).push(part);
+    }
+  }
+
+  const nextActionHint =
+    missingParts.length === 0
+      ? 'All requested parts appear available — extract directly with source quotes and stop.'
+      : `Locate missing [${missingParts.join(', ')}] via SECTIONS links, tables, expandable controls, or a relevant link instead of blind scrolling.`;
+
+  return {
+    requestedParts,
+    availableNow,
+    collectedEarlierCount: collectedInfo.length,
+    missingParts,
+    planSummary: `TASK PLAN: Requested=[${requestedParts.join(', ')}] | Ready=[${availableNow.join(', ') || 'none'}] | Missing=[${missingParts.join(', ') || 'none'}] | CollectedSections=${collectedInfo.length}. ${nextActionHint}`,
+  };
+}
+
 export function buildActionPromptPayload(params: {
   taskDescription: string;
   condition: ExperimentCondition;
@@ -1274,8 +1817,21 @@ export function buildActionPromptPayload(params: {
   maxSteps: number;
   observedProducts?: ObservedProductRecord[];
   taskIntent?: TaskIntentInfo;
+  progressWarning?: string | null;
+  collectedInfo?: CollectedInfoEntry[];
 }): string {
-  const { snapshot, taskDescription, persona, condition, history, stepNumber, maxSteps, observedProducts = [] } = params;
+  const {
+    snapshot,
+    taskDescription,
+    persona,
+    condition,
+    history,
+    stepNumber,
+    maxSteps,
+    observedProducts = [],
+    progressWarning = null,
+    collectedInfo = [],
+  } = params;
   const intent = params.taskIntent || detectTaskIntent(taskDescription);
   const recentHistory = condition === 'E3' ? history.slice(-3) : history.slice(-5);
 
@@ -1316,6 +1872,8 @@ export function buildActionPromptPayload(params: {
       if (el.isBrandHomeLink) parts.push('[HOME]');
       if (el.isNewsletterInput) parts.push('[NEWSLETTER]');
       if (el.inFooter) parts.push('[FOOTER]');
+      if (el.expanded === false) parts.push('[EXPANDABLE:collapsed]');
+      else if (el.expanded === true) parts.push('[EXPANDABLE:expanded]');
       const cleanText = (el.text || '').trim().slice(0, 55);
       if (cleanText) parts.push(`"${cleanText}"`);
       if (el.ariaLabel && el.ariaLabel.trim().toLowerCase() !== cleanText.toLowerCase()) {
@@ -1357,12 +1915,56 @@ export function buildActionPromptPayload(params: {
         .join('\n')
     : 'None.';
 
+  const viewportHeight = snapshot.viewportHeight || 720;
+  const viewportRange = `${snapshot.scrollY}-${Math.min(snapshot.scrollHeight || snapshot.scrollY + viewportHeight, snapshot.scrollY + viewportHeight)}/${snapshot.scrollHeight}`;
+  const lowerTask = taskDescription.toLowerCase();
+  const sectionsList = snapshot.sections || [];
+  const taskKeywords = tokenizeKeywords(taskDescription).filter((t) => !INFO_TASK_META_WORDS.has(t));
+  const prioritizedSections = sectionsList.length > 0
+    ? [...sectionsList]
+        .sort((a, b) => {
+          const score = (s: PageSectionSummary) =>
+            (s.inViewport ? 100 : 0) +
+            taskKeywords.filter((kw) => s.heading.toLowerCase().includes(kw) || (s.id || '').toLowerCase().includes(kw)).length * 25;
+          return score(b) - score(a);
+        })
+        .slice(0, 12)
+    : [];
+  const sectionsIndexText = prioritizedSections.length > 0
+    ? prioritizedSections
+        .map(
+          (s) =>
+            `- ${s.inViewport ? '[IN VIEW] ' : ''}${s.heading.slice(0, 60)}${s.id ? ` (#${s.id})` : ''}${s.listItemCount ? ` [${s.listItemCount} items]` : ''}`,
+        )
+        .join('\n')
+    : '';
+  const activeSectionText = snapshot.activeSection
+    ? [
+        `${snapshot.activeSection.heading}${snapshot.activeSection.id ? ` (#${snapshot.activeSection.id})` : ''}${snapshot.activeSection.inViewport ? ' [IN VIEW]' : ''}`,
+        snapshot.activeSection.text ? snapshot.activeSection.text.slice(0, 1100) : '',
+        snapshot.activeSection.listItems.length > 0
+          ? `LIST ITEMS:\n${snapshot.activeSection.listItems.slice(0, 10).map((li) => `- ${li.slice(0, 140)}`).join('\n')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    : '';
+  const rawViewportText = (snapshot.viewportText || '').trim();
+  const bodyStartNorm = normalizeMatchText((snapshot.bodyExcerpt || '').slice(0, 180));
+  const viewportStartNorm = normalizeMatchText(rawViewportText.slice(0, 180));
+  const showViewportText =
+    rawViewportText.length > 0 &&
+    (snapshot.scrollY > 120 ||
+      Boolean(snapshot.urlHash) ||
+      (viewportStartNorm.length > 0 && viewportStartNorm !== bodyStartNorm));
+
   const sections = [
     `TASK: ${taskDescription}`,
     `INTENT: ${intent.kind} (compare=${intent.wantsComparison}, minInspect=${intent.minProductsToInspect})`,
     `COND: ${condition} (${EXPERIMENT_CONDITIONS[condition].name}) | PERSONA: ${condition === 'E1' ? 'Baseline' : `${persona.code} ${persona.name}`}`,
-    `STEP: ${stepNumber}/${maxSteps} (remaining=${remainingBudget}) | SCROLL: ${snapshot.scrollY}/${snapshot.scrollHeight}`,
+    `STEP: ${stepNumber}/${maxSteps} (remaining=${remainingBudget}) | SCROLL: ${snapshot.scrollY}/${snapshot.scrollHeight} (VIEWPORT: ${viewportRange})`,
     `URL: ${snapshot.url} | TITLE: ${snapshot.title}`,
+    ...(intent.constraintsSummary ? [`CONSTRAINTS: ${intent.constraintsSummary}`] : []),
     `HEADINGS: ${snapshot.headings.slice(0, 6).join(' | ') || 'None'}`,
     `ERRORS: ${snapshot.visibleErrors.slice(0, 4).join(' | ') || 'None'} | FLAGS: captcha=${snapshot.hasCaptchaOrBlock}, login=${snapshot.hasLoginWall}, pay=${snapshot.hasPaymentForm}`,
     `OBSERVED PRODUCTS (verified detail pages inspected: ${observedProducts.filter((p) => p.source === 'detail_page').length}):\n${observedText}`,
@@ -1380,9 +1982,50 @@ export function buildActionPromptPayload(params: {
       'DISCOVERY NOTE: Visible search/category listing-level results are already loaded with real product names, prices, and ratings. If they satisfy the user task and budget criteria, stop with taskAppearsComplete=true and list the best matching listing-level products directly (with exact names and prices, without claiming their detail pages were opened) instead of opening extra product tabs.',
     );
   } else if (intent.kind === 'information_retrieval') {
+    const plan = assessInfoTaskProgress({ taskDescription, snapshot, collectedInfo });
+    const visibleCheckParts = [
+      snapshot.activeSection ? `activeSection="${snapshot.activeSection.heading}" (${snapshot.activeSection.text.length} chars, ${snapshot.activeSection.listItems.length} list items)` : 'activeSection=none',
+      rawViewportText ? `viewportText=${rawViewportText.length} chars` : 'viewportText=none',
+      (snapshot.tables?.length || 0) > 0 ? `tables=${snapshot.tables!.length}` : '',
+      sectionsList.length > 0 ? `sectionsIndexed=${sectionsList.length}` : '',
+    ].filter(Boolean);
     sections.push(
-      'INFO RETRIEVAL NOTE: Do NOT set taskAppearsComplete=true based only on matching keywords, headings, page load, or partial excerpts. Before stopping as complete, extract ONLY browser-visible text into extractedDefinition (full complete definition sentence if requested), identifiedKeyComponents (array of distinct named components from body text if requested), extractedSummary (readable summary in your own words grounded in the page if requested), and supportingText (verbatim quote from visible body text). If required information is still off-screen, scroll or navigate to it first.',
+      plan.planSummary,
+      `TASK CHECK: Requested=[${plan.requestedParts.join(', ')}] | VisibleNow=[${visibleCheckParts.join(', ')}]. Before scrolling, check if ACTIVE SECTION, VISIBLE TABLES, COLLECTED EVIDENCE, or VIEWPORT TEXT already answers the request.`,
     );
+    sections.push(
+      'INFO RETRIEVAL NOTE: Do NOT set taskAppearsComplete=true based only on matching keywords, headings, page load, or partial excerpts. Before stopping as complete, extract ONLY browser-visible text into extractedDefinition (full complete definition sentence if requested), identifiedKeyComponents (array of distinct named components from body text/list items/tables if requested), extractedSummary (readable summary in your own words grounded in the page if requested), and supportingText (verbatim quote from visible body text). Distinguish verbatim supportingText quotes from your generated extractedSummary. If required information is already visible in ACTIVE SECTION, VISIBLE TABLES, COLLECTED EVIDENCE, or VIEWPORT TEXT, extract it and stop now instead of scrolling further.',
+    );
+  }
+  if (progressWarning) {
+    sections.push(`LOOP WARNING: ${progressWarning}`);
+  }
+  if (activeSectionText) {
+    sections.push(`ACTIVE SECTION (visible at current scroll position):\n${activeSectionText}`);
+  }
+  if (showViewportText) {
+    sections.push(`VIEWPORT TEXT (currently visible on screen):\n${rawViewportText.slice(0, 1200)}`);
+  }
+  if ((snapshot.tables?.length || 0) > 0 && intent.kind === 'information_retrieval') {
+    const tablesText = snapshot.tables!
+      .slice(0, 3)
+      .map((t, i) => `T${i + 1}${t.inViewport ? ' [IN VIEW]' : ''}: ${formatTableSummaryLine(t)}`)
+      .join('\n');
+    sections.push(`VISIBLE TABLES:\n${tablesText}`);
+  }
+  if (collectedInfo.length > 0 && intent.kind === 'information_retrieval') {
+    const earlierText = collectedInfo
+      .slice(-5)
+      .map((e, i) => {
+        const listNote = e.listItems.length > 0 ? ` | List: ${e.listItems.slice(0, 4).join(', ')}` : '';
+        const tableNote = (e.tables?.length || 0) > 0 ? ` | Table: ${formatTableSummaryLine(e.tables![0]).slice(0, 160)}` : '';
+        return `C${i + 1} [${e.heading}] (${e.sourceUrl}): ${e.text.slice(0, 200)}${listNote}${tableNote}`;
+      })
+      .join('\n');
+    sections.push(`COLLECTED EVIDENCE (observed earlier in this run — do not re-visit unnecessarily):\n${earlierText}`);
+  }
+  if (sectionsIndexText && intent.kind === 'information_retrieval') {
+    sections.push(`SECTIONS:\n${sectionsIndexText}`);
   }
   if (detailText) sections.push(`CURRENT PRODUCT DETAIL:\n${detailText}`);
   sections.push(
@@ -1406,10 +2049,25 @@ export async function decideNextAgentAction(params: {
   forceFallback?: boolean;
   observedProducts?: ObservedProductRecord[];
   taskIntent?: TaskIntentInfo;
+  progressWarning?: string | null;
+  collectedInfo?: CollectedInfoEntry[];
   deadlineAtMs?: number;
   signal?: AbortSignal;
 }): Promise<AgentDecision> {
-  const { snapshot, taskDescription, persona, condition, history, stepNumber, maxSteps, observedProducts = [], deadlineAtMs, signal } = params;
+  const {
+    snapshot,
+    taskDescription,
+    persona,
+    condition,
+    history,
+    stepNumber,
+    maxSteps,
+    observedProducts = [],
+    progressWarning = null,
+    collectedInfo = [],
+    deadlineAtMs,
+    signal,
+  } = params;
 
   if (!params.forceFallback) {
     const promptPrepStart = Date.now();
@@ -1424,6 +2082,8 @@ export async function decideNextAgentAction(params: {
       maxSteps,
       observedProducts,
       taskIntent: resolvedIntent,
+      progressWarning,
+      collectedInfo,
     });
 
     const schemaProperties: Record<string, unknown> = {
@@ -1555,7 +2215,7 @@ export async function decideNextAgentAction(params: {
     result.apiMeta.promptChars = promptChars;
 
     // Fall through to clearly labelled deterministic fallback with exact error reason & code
-    const fb = decideFallbackAction({ taskDescription, persona, condition, snapshot, history, observedProducts });
+    const fb = decideFallbackAction({ taskDescription, persona, condition, snapshot, history, observedProducts, collectedInfo });
     return {
       ...fb,
       executionMode: 'fallback',
@@ -1568,7 +2228,7 @@ export async function decideNextAgentAction(params: {
   }
 
   return {
-    ...decideFallbackAction({ taskDescription, persona, condition, snapshot, history, observedProducts }),
+    ...decideFallbackAction({ taskDescription, persona, condition, snapshot, history, observedProducts, collectedInfo }),
     personaInjected: false,
     conditionApplied: condition,
     apiMeta: { attempted: false, succeeded: false, status: 'not_called', error: null, retryWindow: null, latencyMs: null },
@@ -1592,15 +2252,15 @@ export function isSearchTaskDescription(taskDescription: string): boolean {
   if (/\b(register|rsvp|sign up|fill (?:out|the) form|submit (?:the )?form)\b/i.test(lower)) {
     return false;
   }
-  const hasShoppingCue =
-    /\b(product|lipstick|shoes|shirt|laptop|phone|book|books|cream|serum|dress|watch|bag|item|shade|colou?r|price|prices|under\s*[₹$£€]?\s*\d|below\s*[₹$£€]?\s*\d|affordable|budget|search box|search bar|buy|shop)\b/i.test(
+  const hasExplicitShoppingAction =
+    /\b(under\s*[₹$£€]?\s*\d|below\s*[₹$£€]?\s*\d|affordable|budget|buy|shop|store|cart|shade|colou?r|product|lipstick|shoes|shirt|laptop|phone|dress|watch|bag|serum|cream|headphones|earbuds)\b/i.test(
       lower,
     );
   const isOnPageReadingCue =
-    /\b(on this page|on the page|summarize|summary of|definition of|explain|list (?:its|the) key|overview|key components|key points)\b/i.test(
+    /\b(on this page|on the page|summarize|summary of|definition of|explain|list (?:its|the) key|overview|key components|key points|tuition|fees?|deadlines?|eligibility|admissions?|syllabus|policy|policies|office hours|opening hours|schedule|contact email|email address|guidelines?|handbook|permit|documentation|faq|instructions|merit scholarship|financial aid)\b/i.test(
       lower,
     );
-  if (isOnPageReadingCue && !hasShoppingCue) {
+  if (isOnPageReadingCue && !hasExplicitShoppingAction) {
     return false;
   }
   return /\b(find|search|look for|browse|show me|recommend|discover|compare|check price|locate)\b/i.test(lower) ||
@@ -1689,6 +2349,15 @@ export function extractSearchQueryFromTask(taskDescription: string): string {
 
 export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
   const lower = taskDescription.toLowerCase();
+  const budget = extractBudgetConstraint(taskDescription);
+  const constraintParts: string[] = [];
+  if (budget.maxPrice !== null) constraintParts.push(`budget <= ${budget.maxPrice}`);
+  if (budget.wantsAffordable) constraintParts.push('affordable');
+  const constraintFields = {
+    budgetMaxPrice: budget.maxPrice,
+    wantsAffordable: budget.wantsAffordable,
+    constraintsSummary: constraintParts.length > 0 ? constraintParts.join(', ') : null,
+  };
 
   if (isRegistrationTaskDescription(taskDescription)) {
     return {
@@ -1699,10 +2368,15 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
       searchQuery: null,
       requiresSearchBar: false,
       summaryLabel: 'Form Completion / Registration',
+      ...constraintFields,
     };
   }
 
-  const hasProductCue = PRODUCT_DOMAIN_RE.test(lower);
+  const lowerForProductCheck = lower.replace(
+    /\bcomputer\s+(?:science|engineering|applications|studies|lab|department|systems\s+program|vision)\b/gi,
+    'academic_program',
+  );
+  const hasProductCue = PRODUCT_DOMAIN_RE.test(lowerForProductCheck);
   const explicitMultiPageCompare =
     /\b(open (?:at least )?(?:two|2|three|3)|at least (?:two|2|three|3)|(?:two|2|three|3) (?:different )?(?:[a-z]+\s+){0,2}(?:product|item|laptop|phone|book|listing)s?(?: pages?)|product pages?|navigate back|visit (?:two|2|three|3))\b/i.test(
       lower,
@@ -1716,7 +2390,7 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
       : 2
     : 0;
   const isOnPageReadingCue =
-    /\b(on this page|on the page|summarize|summary of|definition of|explain|list (?:its|the) key|overview|key components|key points)\b/i.test(
+    /\b(on this page|on the page|summarize|summary of|definition of|explain|list (?:its|the) key|overview|key components|key points|tuition|fees?|deadlines?|eligibility|admissions?|syllabus|policy|policies|office hours|opening hours|schedule|contact email|email address|guidelines?|handbook|permit|documentation|faq|instructions|merit scholarship|financial aid)\b/i.test(
       lower,
     );
 
@@ -1732,6 +2406,7 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
       searchQuery: null,
       requiresSearchBar: false,
       summaryLabel: 'Information Retrieval / Reading',
+      ...constraintFields,
     };
   }
 
@@ -1744,6 +2419,7 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
       searchQuery: cleanedQuery || null,
       requiresSearchBar: false,
       summaryLabel: 'Product Browsing & Comparison',
+      ...constraintFields,
     };
   }
 
@@ -1756,6 +2432,7 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
       searchQuery: cleanedQuery || null,
       requiresSearchBar: false,
       summaryLabel: 'Product Catalogue Browsing',
+      ...constraintFields,
     };
   }
 
@@ -1768,6 +2445,7 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
       searchQuery: cleanedQuery || null,
       requiresSearchBar: Boolean(cleanedQuery) && !BROWSING_CUE_RE.test(lower),
       summaryLabel: 'Product Discovery / Search',
+      ...constraintFields,
     };
   }
 
@@ -1780,6 +2458,7 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
       searchQuery: null,
       requiresSearchBar: false,
       summaryLabel: 'Information Retrieval / Reading',
+      ...constraintFields,
     };
   }
 
@@ -1791,6 +2470,7 @@ export function detectTaskIntent(taskDescription: string): TaskIntentInfo {
     searchQuery: null,
     requiresSearchBar: false,
     summaryLabel: 'General Website Browsing',
+    ...constraintFields,
   };
 }
 
@@ -1908,6 +2588,7 @@ export function verifyInfoRetrievalEvidence(params: {
   extractedSummary?: string | null;
   supportingText?: string | null;
   reasoningSummary?: string | null;
+  collectedInfo?: CollectedInfoEntry[];
   isFallback?: boolean;
 }): {
   verified: boolean;
@@ -1924,6 +2605,7 @@ export function verifyInfoRetrievalEvidence(params: {
     extractedSummary,
     supportingText,
     reasoningSummary,
+    collectedInfo = [],
     isFallback = false,
   } = params;
 
@@ -1936,9 +2618,46 @@ export function verifyInfoRetrievalEvidence(params: {
   const wantsSummary = /\b(summarize|summary|overview|briefly explain|in brief)\b/i.test(lowerTask);
 
   const subjectKeywords = tokenizeKeywords(taskDescription).filter((t) => !INFO_TASK_META_WORDS.has(t));
-  const bodyClean = (snapshot.bodyExcerpt || '').replace(/\s+/g, ' ').trim();
+  const activeSectionText = (snapshot.activeSection?.text || '').replace(/\s+/g, ' ').trim();
+  const activeListItems = [
+    ...(snapshot.activeSection?.listItems || []),
+    ...collectedInfo.flatMap((e) => e.listItems || []),
+  ]
+    .map((li) => li.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const tableLines = [
+    ...(snapshot.tables || []).map(formatTableSummaryLine),
+    ...collectedInfo.flatMap((e) => (e.tables || []).map(formatTableSummaryLine)),
+  ].filter(Boolean);
+  const viewportClean = (snapshot.viewportText || '').replace(/\s+/g, ' ').trim();
+  const rawBodyClean = (snapshot.bodyExcerpt || '').replace(/\s+/g, ' ').trim();
+  // Combine all browser-visible text sources (active scrolled section, tables, collected earlier sections/pages,
+  // viewport text, list items, and body excerpt) while deduplicating identical blocks.
+  const bodySegments: string[] = [];
+  const seenSegments = new Set<string>();
+  const pushSegment = (seg: string) => {
+    const clean = seg.trim();
+    if (!clean) return;
+    const key = clean.slice(0, 120).toLowerCase();
+    if (seenSegments.has(key)) return;
+    seenSegments.add(key);
+    bodySegments.push(clean);
+  };
+  pushSegment(activeSectionText);
+  if (activeListItems.length > 0) pushSegment(activeListItems.join(' ; '));
+  for (const tl of tableLines) pushSegment(tl);
+  pushSegment(viewportClean);
+  for (const entry of collectedInfo) {
+    pushSegment(entry.text);
+  }
+  pushSegment(rawBodyClean);
+  const bodyClean = bodySegments.join(' ').trim();
   const bodyNorm = normalizeMatchText(bodyClean);
-  const headingsNorm = snapshot.headings.map((h) => normalizeMatchText(h));
+  const headingsNorm = [
+    ...snapshot.headings,
+    ...(snapshot.activeSection?.heading ? [snapshot.activeSection.heading] : []),
+    ...collectedInfo.map((e) => e.heading),
+  ].map((h) => normalizeMatchText(h));
   const fullDomNorm = `${normalizeMatchText(snapshot.title || '')} ${headingsNorm.join(' ')} ${bodyNorm}`.trim();
 
   // Helper: reject strings that merely repeat headings or keyword lists
@@ -2005,9 +2724,24 @@ export function verifyInfoRetrievalEvidence(params: {
       if (groundedComponents.length >= 2) {
         verifiedComponents = groundedComponents.slice(0, 10);
       } else if (!isFallback) {
-        const bodyExtracted = extractComponentsFromBodyText(snapshot.bodyExcerpt || '', subjectKeywords);
-        if (bodyExtracted.length >= 2) {
-          verifiedComponents = bodyExtracted;
+        const listExtracted = activeListItems
+          .map((item) => item.replace(/^[•*\-–\d.)\s]+/, '').trim())
+          .filter((item) => item.length >= 3 && item.length <= 120);
+        if (listExtracted.length >= 2) {
+          const merged: string[] = [];
+          const mergedSeen = new Set<string>();
+          for (const item of [...groundedComponents, ...listExtracted]) {
+            const k = normalizeMatchText(item);
+            if (!k || mergedSeen.has(k)) continue;
+            mergedSeen.add(k);
+            merged.push(item);
+          }
+          verifiedComponents = merged.slice(0, 10);
+        } else {
+          const bodyExtracted = extractComponentsFromBodyText(bodyClean, subjectKeywords);
+          if (bodyExtracted.length >= 2) {
+            verifiedComponents = bodyExtracted;
+          }
         }
       }
 
@@ -2094,12 +2828,16 @@ export function verifyInfoRetrievalEvidence(params: {
   }
 
   const verified = missingRequirements.length === 0;
+  const distinctSources = Array.from(
+    new Set([snapshot.url, ...collectedInfo.map((e) => e.sourceUrl)].filter(Boolean)),
+  );
+  const multiSourceSuffix = distinctSources.length > 1 ? ` across ${distinctSources.length} observed section(s)/page(s)` : '';
   let verificationNote: string;
   if (verified) {
     verificationNote =
       wantsDefinition || wantsComponents || wantsSummary
-        ? 'Verified complete requested answer, key components, summary, and supporting browser-visible evidence from rendered DOM.'
-        : 'Verified requested factual information directly from rendered page body text.';
+        ? `Verified complete requested answer, key components, summary, and supporting browser-visible evidence from rendered DOM${multiSourceSuffix}.`
+        : `Verified requested factual information directly from rendered page body text${multiSourceSuffix}.`;
   } else if (wantsDefinition && wantsComponents) {
     verificationNote =
       'The browser located the relevant section, but the complete requested definition and key components were not verified. The task is therefore marked Incomplete.';
@@ -2503,7 +3241,10 @@ function isSelfNavigationLink(href: string | undefined, currentUrl: string): boo
 }
 
 export function computeStateFingerprint(snapshot: PageSnapshot): string {
-  const textSample = (snapshot.bodyExcerpt || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const textSample = (snapshot.viewportText || snapshot.activeSection?.text || snapshot.bodyExcerpt || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
   let hash = 0;
   const len = Math.min(textSample.length, 800);
   for (let i = 0; i < len; i++) {
@@ -2519,7 +3260,11 @@ export function computeStateFingerprint(snapshot: PageSnapshot): string {
   const errCount = snapshot.visibleErrors.length;
   const listingCount = (snapshot.productListings || []).length;
   const modalFlag = snapshot.hasOpenModal ? 1 : 0;
-  return `${snapshot.url}|y=${scrollBucket}|h=${Math.round((snapshot.scrollHeight || 0) / 100)}|e=${elCount}|m=${modalFlag}|err=${errCount}:${(errHash >>> 0).toString(16)}|p=${listingCount}|t=${(hash >>> 0).toString(16)}`;
+  const sectionKey = (snapshot.activeSection?.id || snapshot.activeSection?.heading || snapshot.urlHash || '')
+    .replace(/\s+/g, '_')
+    .toLowerCase()
+    .slice(0, 32);
+  return `${snapshot.url}|y=${scrollBucket}|h=${Math.round((snapshot.scrollHeight || 0) / 100)}|s=${sectionKey}|e=${elCount}|m=${modalFlag}|err=${errCount}:${(errHash >>> 0).toString(16)}|p=${listingCount}|t=${(hash >>> 0).toString(16)}`;
 }
 
 export function hasRegistrationConfirmationText(snapshot: PageSnapshot): boolean {
@@ -2601,8 +3346,9 @@ export function decideFallbackAction(params: {
   snapshot: PageSnapshot;
   history: ExperimentAction[];
   observedProducts?: ObservedProductRecord[];
+  collectedInfo?: CollectedInfoEntry[];
 }): AgentDecision {
-  const { snapshot, taskDescription, persona, condition, history, observedProducts = [] } = params;
+  const { snapshot, taskDescription, persona, condition, history, observedProducts = [], collectedInfo = [] } = params;
   const lowerBody = snapshot.bodyExcerpt.toLowerCase();
   const lowerTitle = snapshot.title.toLowerCase();
   const registrationTask = isRegistrationTaskDescription(taskDescription);
@@ -3061,8 +3807,14 @@ export function decideFallbackAction(params: {
   if (searchTask && (alreadySearched || looksLikeSearchResultsUrl || listings.length >= 2) && listings.length > 0) {
     const pageCategoryContext = `${snapshot.url} ${snapshot.title || ''} ${snapshot.headings.join(' ')}`;
     const { matches, budget, recommended } = rankProductsForTask(listings, taskDescription, pageCategoryContext);
-    if (matches.length > 0) {
-      const summaryLines = matches.slice(0, 5).map((m, idx) => {
+    const qualifyingMatches = budget.maxPrice !== null ? matches.filter((m) => m.withinBudget) : matches;
+    const qualifyingRecommended =
+      budget.maxPrice !== null
+        ? (recommended && recommended.withinBudget ? recommended : qualifyingMatches[0] ?? null)
+        : recommended;
+    const constraintTag = budget.maxPrice !== null ? ` (budget <= ${budget.maxPrice})` : '';
+    if (qualifyingMatches.length > 0) {
+      const summaryLines = qualifyingMatches.slice(0, 5).map((m, idx) => {
         const p = m.product;
         const parts = [`${idx + 1}. ${p.title}`];
         if (p.price) parts.push(`(${p.price})`);
@@ -3070,28 +3822,38 @@ export function decideFallbackAction(params: {
         return parts.join(' ');
       });
       const recLine =
-        recommended && (budget.wantsAffordable || budget.maxPrice !== null)
-          ? ` Best budget-friendly real DOM match: "${recommended.product.title}"${recommended.product.price ? ` at ${recommended.product.price}` : ''}${recommended.product.rating ? ` (${recommended.product.rating})` : ''}.`
+        qualifyingRecommended && (budget.wantsAffordable || budget.maxPrice !== null)
+          ? ` Best budget-friendly real DOM match: "${qualifyingRecommended.product.title}"${qualifyingRecommended.product.price ? ` at ${qualifyingRecommended.product.price}` : ''}${qualifyingRecommended.product.rating ? ` (${qualifyingRecommended.product.rating})` : ''}.`
           : '';
-      const evidenceText = `Found ${matches.length} visible matching product listing(s) on ${snapshot.url}: ${summaryLines.join('; ')}.${recLine}`;
+      const evidenceText = `Found ${qualifyingMatches.length} visible matching product listing(s)${constraintTag} on ${snapshot.url}: ${summaryLines.join('; ')}.${recLine}`;
       return {
         actionType: 'stop',
         targetRefId: null,
         targetDescription: 'Search Results Product Listings',
         inputValue: null,
-        reasoningSummary: `Deterministic fallback (${condition}, ${persona.code}): Inspected ${listings.length} real DOM product listing(s)${budget.wantsAffordable || budget.maxPrice ? ' and ranked by parsed real price' : ''}, finding ${matches.length} matching "${searchQuery || 'catalog criteria'}". Did not add to cart, purchase, or log in.${recLine}`,
+        reasoningSummary: `Deterministic fallback (${condition}, ${persona.code}): Inspected ${listings.length} real DOM product listing(s)${budget.wantsAffordable || budget.maxPrice !== null ? ' and filtered/ranked by parsed real price' : ''}, finding ${qualifyingMatches.length} matching "${searchQuery || 'catalog criteria'}"${constraintTag}. Did not add to cart, purchase, or log in.${recLine}`,
         observation: evidenceText.slice(0, 360),
-        usabilityNote: matches.some((m) => !m.product.price || !m.product.rating)
+        usabilityNote: qualifyingMatches.some((m) => !m.product.price || !m.product.rating)
           ? 'Some visible product listings omitted price or rating metadata; missing fields were not invented.'
           : null,
         taskAppearsComplete: true,
         completionEvidence: evidenceText.slice(0, 600),
-        shouldStopReason: 'Matching product listings collected and compared from rendered listings.',
+        shouldStopReason: `Matching product listings${constraintTag} collected and verified from rendered listings.`,
         executionMode: 'fallback',
       };
     }
 
-    // No matching product in current viewport — scroll once or twice only if the page actually has more height
+    const overBudgetListingsCount =
+      budget.maxPrice !== null
+        ? listings.filter((l) => {
+            const p = parsePriceValue(l.price);
+            return p !== null && p > budget.maxPrice!;
+          }).length
+        : 0;
+    const overBudgetMatchedCount = matches.length > 0 ? matches.length : overBudgetListingsCount;
+    const hadOverBudgetOnly = budget.maxPrice !== null && overBudgetMatchedCount > 0;
+
+    // No matching (and in-budget) product in current viewport — scroll once or twice only if the page actually has more height
     const scrollCount = history.filter((h) => h.actionType === 'scroll').length;
     if (scrollCount < 2 && snapshot.scrollY + 250 < snapshot.scrollHeight) {
       return {
@@ -3099,7 +3861,9 @@ export function decideFallbackAction(params: {
         targetRefId: null,
         targetDescription: 'Search results viewport down',
         inputValue: 'down',
-        reasoningSummary: `Inspected ${listings.length} product listing(s), none matched all attributes of "${searchQuery}" yet. Scrolling down to inspect more visible listings.`,
+        reasoningSummary: hadOverBudgetOnly
+          ? `Inspected ${listings.length} product listing(s); ${overBudgetMatchedCount} exceeded the requested budget cap <= ${budget.maxPrice}. Scrolling down to inspect more visible listings.`
+          : `Inspected ${listings.length} product listing(s), none matched all attributes of "${searchQuery}" yet. Scrolling down to inspect more visible listings.`,
         observation: `Scroll offset ${snapshot.scrollY} / ${snapshot.scrollHeight}px.`,
         usabilityNote: null,
         taskAppearsComplete: false,
@@ -3114,16 +3878,20 @@ export function decideFallbackAction(params: {
       targetRefId: null,
       targetDescription: alreadySearched ? 'Search Results' : 'Catalogue Listings',
       inputValue: null,
-      reasoningSummary: alreadySearched
-        ? `Inspected ${listings.length} visible product listing(s) after searching for "${searchQuery}", but could not verify an exact matching product in the rendered text.`
-        : `Inspected ${listings.length} visible product listing(s) on ${snapshot.url}, but could not verify a match for "${searchQuery}" in the rendered cards or budget criteria.`,
-      observation: `Sample titles observed: ${listings.slice(0, 3).map((l) => l.title).join(' | ').slice(0, 260)}`,
+      reasoningSummary: hadOverBudgetOnly
+        ? `Inspected ${listings.length} visible product listing(s); ${overBudgetMatchedCount} exceeded the requested budget cap <= ${budget.maxPrice}. Not marking task complete.`
+        : alreadySearched
+          ? `Inspected ${listings.length} visible product listing(s) after searching for "${searchQuery}", but could not verify an exact matching product in the rendered text.`
+          : `Inspected ${listings.length} visible product listing(s) on ${snapshot.url}, but could not verify a match for "${searchQuery}" in the rendered cards or budget criteria.`,
+      observation: `Sample titles observed: ${listings.slice(0, 3).map((l) => `${l.title}${l.price ? ` (${l.price})` : ''}`).join(' | ').slice(0, 260)}`,
       usabilityNote: null,
       taskAppearsComplete: false,
       completionEvidence: null,
-      shouldStopReason: alreadySearched
-        ? `Search executed for "${searchQuery}", but no product listing in the inspected results matched the requested criteria.`
-        : `No product listing on ${snapshot.url} matched "${searchQuery}" under the requested criteria.`,
+      shouldStopReason: hadOverBudgetOnly
+        ? `Visible listings were inspected, but none satisfied the requested budget cap <= ${budget.maxPrice}.`
+        : alreadySearched
+          ? `Search executed for "${searchQuery}", but no product listing in the inspected results matched the requested criteria.`
+          : `No product listing on ${snapshot.url} matched "${searchQuery}" under the requested criteria.`,
       executionMode: 'fallback',
     };
   }
@@ -3141,13 +3909,17 @@ export function decideFallbackAction(params: {
 
     if (!hasQueryEntered) {
       const label = searchInput.ariaLabel || searchInput.placeholder || searchInput.text || searchInput.id || searchInput.name || 'Search input';
+      const fbIntent = detectTaskIntent(taskDescription);
+      const constraintNote = fbIntent.constraintsSummary
+        ? ` (preserving task constraint: ${fbIntent.constraintsSummary} for post-search filtering & verification)`
+        : '';
       return {
         actionType: 'type',
         targetRefId: searchInput.refId,
         targetDescription: label.slice(0, 100),
         inputValue: searchQuery,
-        reasoningSummary: `Deterministic fallback (${condition}, ${persona.code}): Identified search input "${label.slice(0, 50)}" via DOM inspection and entering concise query "${searchQuery}".`,
-        observation: `Found <${searchInput.tag}>${searchInput.id ? `#${searchInput.id}` : ''}${searchInput.name ? `[name="${searchInput.name}"]` : ''} (${searchInput.type || searchInput.role || 'text'}).`,
+        reasoningSummary: `Deterministic fallback (${condition}, ${persona.code}): Identified search input "${label.slice(0, 50)}" via DOM inspection and entering concise query "${searchQuery}"${constraintNote}.`,
+        observation: `Found <${searchInput.tag}>${searchInput.id ? `#${searchInput.id}` : ''}${searchInput.name ? `[name="${searchInput.name}"]` : ''} (${searchInput.type || searchInput.role || 'text'})${constraintNote}.`,
         usabilityNote: null,
         taskAppearsComplete: false,
         completionEvidence: null,
@@ -3500,6 +4272,7 @@ export function decideFallbackAction(params: {
     const infoCheck = verifyInfoRetrievalEvidence({
       taskDescription,
       snapshot,
+      collectedInfo,
       isFallback: true,
     });
     if (infoCheck.verified) {
@@ -3530,13 +4303,23 @@ export function decideFallbackAction(params: {
       );
     const metaWords = new Set([...INFO_TASK_META_WORDS]);
     const infoKeywords = tokenizeKeywords(taskDescription).filter((t) => !metaWords.has(t));
-    const lowerHeadingText = snapshot.headings.join(' ').toLowerCase();
+    const lowerHeadingText = [
+      ...snapshot.headings,
+      ...(snapshot.activeSection?.heading ? [snapshot.activeSection.heading] : []),
+    ]
+      .join(' ')
+      .toLowerCase();
     const lowerTitleText = (snapshot.title || '').toLowerCase();
+    const lowerVisibleText = `${lowerBody} ${(snapshot.viewportText || '').toLowerCase()} ${(snapshot.activeSection?.text || '').toLowerCase()}`;
     const relevantSectionVisible = infoKeywords.some(
-      (kw) => lowerHeadingText.includes(kw) || lowerTitleText.includes(kw) || lowerBody.includes(kw),
+      (kw) => lowerHeadingText.includes(kw) || lowerTitleText.includes(kw) || lowerVisibleText.includes(kw),
+    );
+    const activeSectionSubstantive = Boolean(
+      snapshot.activeSection &&
+        ((snapshot.activeSection.text || '').length >= 80 || (snapshot.activeSection.listItems || []).length >= 2),
     );
     const scrollHistoryInfo = history.filter((h) => h.actionType === 'scroll');
-    const canScrollMore = snapshot.scrollY + 720 < snapshot.scrollHeight && scrollHistoryInfo.length < 2;
+    const canScrollMore = snapshot.scrollY + (snapshot.viewportHeight || 720) < snapshot.scrollHeight && scrollHistoryInfo.length < 2;
     const lastScrollFlat =
       scrollHistoryInfo.length > 0 &&
       /no new content|unchanged|reached bottom/i.test(scrollHistoryInfo[scrollHistoryInfo.length - 1].observation || '');
@@ -3544,7 +4327,7 @@ export function decideFallbackAction(params: {
 
     // In deterministic fallback mode on rich definition/component/summary tasks, never fabricate completion.
     // Stop cleanly as Incomplete once the relevant section is visible and scrolling is unnecessary or exhausted.
-    if (requiresRichExtraction && relevantSectionVisible && (!canScrollMore || lastScrollFlat || navigatedAlready)) {
+    if (requiresRichExtraction && relevantSectionVisible && (!canScrollMore || lastScrollFlat || navigatedAlready || activeSectionSubstantive)) {
       return {
         actionType: 'stop',
         targetRefId: null,
@@ -4091,13 +4874,26 @@ export async function evaluateExperimentHeuristics(params: {
     return { ...fbEval, apiMeta: res.apiMeta };
   }
 
+  const stoppedBeforePlanningByAccessBlock =
+    experiment.status === 'blocked' &&
+    experiment.actions.every((a) => a.decisionSource === 'browser_layer' || a.actionType === 'navigate' || a.actionType === 'stop') &&
+    experiment.actions.some(
+      (a) =>
+        a.actionType === 'stop' &&
+        a.status === 'blocked' &&
+        /(captcha|bot|maintenance|downtime|waf|access restriction|rate limit|http\s*(401|403|429|451|50\d)|empty|inaccessible)/i.test(
+          `${a.targetElement || ''} ${a.errorDetails || ''}`,
+        ),
+    );
   const fbEval = buildDeterministicHeuristicEvaluation(
     experiment,
-    experiment.executionMode === 'hybrid'
-      ? 'Evaluation generated in rule-based fallback mode because the session switched from Gemini AI to fallback mid-run.'
-      : experiment.executionMode === 'fallback'
-        ? 'Evaluation generated in deterministic fallback mode (0 Gemini agent actions executed).'
-        : null,
+    stoppedBeforePlanningByAccessBlock
+      ? 'Stopped safely before AI or fallback action planning because the target page could not be observed for heuristic scoring.'
+      : experiment.executionMode === 'hybrid'
+        ? 'Evaluation generated in rule-based fallback mode because the session switched from Gemini AI to fallback mid-run.'
+        : experiment.executionMode === 'fallback'
+          ? 'Evaluation generated in deterministic fallback mode (0 Gemini agent actions executed).'
+          : null,
     preDetectedMismatch,
   );
   return {
@@ -4331,8 +5127,17 @@ export function buildDeterministicHeuristicEvaluation(
     (experiment.executionMode === 'hybrid' && geminiActionCount > 0);
   const isFallbackOnlyRun = !isHybridRun && geminiActionCount === 0;
 
+  const blockedBeforeAgentPlanning = unobservableBlockedRun && isFallbackOnlyRun && fallbackActionCount === 0;
   let executionPersonaNote = '';
-  if (experiment.condition === 'E2' || experiment.condition === 'E3') {
+  if (blockedBeforeAgentPlanning) {
+    executionPersonaNote =
+      ` Agent Actions: 0 Gemini, 0 fallback (stopped by browser safety layer before planning).` +
+      (experiment.condition === 'E2' || experiment.condition === 'E3'
+        ? ` Persona Instructions Sent: No. Persona Behavior Verified: No.` +
+          (experiment.condition === 'E3' ? ' E3 Constraints: Not applied.' : '')
+        : '') +
+      ` Evaluation Source: Evaluation Unavailable (page could not be observed for scoring). Research Eligibility: Ineligible${experiment.condition === 'E1' ? '.' : ' for Gemini persona comparison.'}`;
+  } else if (experiment.condition === 'E2' || experiment.condition === 'E3') {
     if (isHybridRun) {
       const sentFlag =
         trace?.personaInstructionsSent !== undefined
@@ -4381,9 +5186,11 @@ export function buildDeterministicHeuristicEvaluation(
 
   const summary = mismatch?.detected
     ? `[Fallback Rule-Based Evaluation] Classified as Task-Website Mismatch (excluded from website usability defect count & average severity). ${mismatch.reason} Browser evidence recorded ${experiment.actions.length} real action(s) and preserved ${issues.length} genuine website usability defect(s).${executionPersonaNote}`
-    : blockedByAccessRestriction
-      ? `[Fallback Rule-Based Evaluation] Stopped safely because ${experiment.websiteUrl} served ${restrictionHeadline} (${experiment.stopReason || 'access restricted'}). Classified as an access restriction rather than a website usability defect (${issues.length} genuine usability defect(s) recorded).${fallbackReason ? ` Fallback note: ${fallbackReason}` : ''}${executionPersonaNote}`
-      : `[Fallback Rule-Based Evaluation] Browser evidence recorded ${experiment.actions.length} real action(s) on ${experiment.websiteUrl} under ${experiment.condition} (${experiment.personaSnapshot.name}) with final status "${experiment.status}". Identified ${issues.length} genuine evidence-based usability defect(s).${fallbackReason ? ` Fallback note: ${fallbackReason}` : ''}${executionPersonaNote}`;
+    : blockedBeforeAgentPlanning
+      ? `[Evaluation Unavailable — Access Restriction] Stopped safely because ${experiment.websiteUrl} served ${restrictionHeadline} (${experiment.stopReason || 'access restricted'}). Classified as an access restriction rather than a website usability defect (${issues.length} genuine usability defect(s) recorded).${fallbackReason ? ` Note: ${fallbackReason}` : ''}${executionPersonaNote}`
+      : blockedByAccessRestriction
+        ? `[Fallback Rule-Based Evaluation] Stopped safely because ${experiment.websiteUrl} served ${restrictionHeadline} (${experiment.stopReason || 'access restricted'}). Classified as an access restriction rather than a website usability defect (${issues.length} genuine usability defect(s) recorded).${fallbackReason ? ` Fallback note: ${fallbackReason}` : ''}${executionPersonaNote}`
+        : `[Fallback Rule-Based Evaluation] Browser evidence recorded ${experiment.actions.length} real action(s) on ${experiment.websiteUrl} under ${experiment.condition} (${experiment.personaSnapshot.name}) with final status "${experiment.status}". Identified ${issues.length} genuine evidence-based usability defect(s).${fallbackReason ? ` Fallback note: ${fallbackReason}` : ''}${executionPersonaNote}`;
 
   return {
     summary,

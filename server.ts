@@ -233,8 +233,9 @@ export function createApiApp(): express.Express {
   });
 
   // Shared handler for POST /experiments/run and POST /agent/autonomous
-  const handleRunExperiment = async (req: AuthedRequest, res: Response) => {
-    const parsed = RunExperimentSchema.safeParse(req.body);
+  const handleRunExperiment = async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const parsed = RunExperimentSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
         error: 'Please check your experiment inputs.',
@@ -307,6 +308,9 @@ export function createApiApp(): express.Express {
       experiment: record,
       streamUrl: `/experiments/${started.experimentId}/stream`,
     });
+    } catch (err) {
+      next(err);
+    }
   };
 
   app.post('/experiments/run', requireBrowserIdentity, handleRunExperiment);
@@ -492,35 +496,47 @@ export function createApiApp(): express.Express {
   });
 
   // GET /reports/:experimentId/download?format=pdf|csv
-  app.get('/reports/:experimentId/download', requireBrowserIdentity, async (req: AuthedRequest, res: Response) => {
-    const exp = getExperimentById(req.browserId!, req.params.experimentId);
-    if (!exp) {
-      res.status(404).json({ error: 'Experiment record not found.' });
-      return;
-    }
-    const format = String(req.query.format || 'pdf').toLowerCase();
-    if (format === 'csv') {
-      const csv = generateExperimentCsv(exp);
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="synthetic-user-lab-${exp.id}.csv"`);
-      res.send(csv);
-      return;
-    }
+  app.get(
+    '/reports/:experimentId/download',
+    requireBrowserIdentity,
+    async (req: AuthedRequest, res: Response, next: NextFunction) => {
+      try {
+        const exp = getExperimentById(req.browserId!, req.params.experimentId);
+        if (!exp) {
+          res.status(404).json({ error: 'Experiment record not found.' });
+          return;
+        }
+        const format = String(req.query.format || 'pdf').toLowerCase();
+        if (format === 'csv') {
+          const csv = generateExperimentCsv(exp);
+          res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+          res.setHeader('Content-Disposition', `attachment; filename="synthetic-user-lab-${exp.id}.csv"`);
+          res.send(csv);
+          return;
+        }
 
-    let report = getSavedReport(req.browserId!, exp.id);
-    if (isReportStale(report, exp)) {
-      report = buildResearchReport(exp);
-      saveReport(req.browserId!, report);
-    }
-    const pdfBuffer = await generateReportPdfBuffer(report!, exp);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="synthetic-user-lab-${exp.id}.pdf"`);
-    res.send(pdfBuffer);
-  });
+        let report = getSavedReport(req.browserId!, exp.id);
+        if (isReportStale(report, exp)) {
+          report = buildResearchReport(exp);
+          saveReport(req.browserId!, report);
+        }
+        const pdfBuffer = await generateReportPdfBuffer(report!, exp);
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="synthetic-user-lab-${exp.id}.pdf"`);
+        res.send(pdfBuffer);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   // Safe error handler
-  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  app.use((err: Error, _req: Request, res: Response, next: NextFunction) => {
     console.error('[server error]', err.message);
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
     if (/malformed database schema|database disk image is malformed|sqlite_corrupt/i.test(err.message)) {
       try {
         closeDb();

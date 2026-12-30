@@ -237,7 +237,11 @@ export function buildResearchReport(exp: ExperimentRecord): ResearchReport {
         `Evaluation Source: ${meta.evaluationSourceLabel}\n` +
         `Task-Website Mismatch Detected: ${mismatch ? 'Yes (excluded from defect counts & average severity)' : 'No'}\n` +
         `Access Restriction Encountered: ${restriction ? `Yes — ${restriction.label}` : 'No'}\n` +
-        `Action Success Rate: ${exp.metrics.actionSuccessRate}%\n` +
+        `Action Success Rate: ${
+          restriction && meta.geminiActions === 0 && meta.fallbackActions === 0
+            ? 'N/A (blocked before agent planning)'
+            : `${exp.metrics.actionSuccessRate}%`
+        }\n` +
         `Total Actions: ${exp.metrics.totalActions} (${exp.metrics.successfulActions} succeeded, ${exp.metrics.failedActions} failed)\n` +
         `Retries Recorded: ${exp.metrics.retries}\n` +
         `Execution Time: ${durationSec} seconds\n` +
@@ -293,21 +297,23 @@ export function buildResearchReport(exp: ExperimentRecord): ResearchReport {
       number: 12,
       title: 'Discussion',
       content:
-        `Under ${cond.title} with persona ${exp.personaSnapshot.code} (${exp.personaSnapshot.name}), the agent ` +
-        `achieved a ${exp.metrics.actionSuccessRate}% action success rate over ${exp.metrics.totalActions} action(s) ` +
-        `in ${durationSec}s. ` +
-        (restriction
-          ? `The target website served an external access restriction (${restriction.label}) rather than the live workflow. Access restrictions are recorded as observations and excluded from usability defect scoring. `
-          : mismatch
-            ? `The session identified a Task-Website Mismatch (${mismatch.reason}). This task failure is preserved as an experiment observation and excluded from website usability defect metrics. ${genuineIssues.length} genuine website usability defect(s) were recorded separately. `
-            : `The session surfaced ${exp.metrics.usabilityIssueCount} evidence-grounded website usability defect(s). `) +
-        (meta.executionMode === 'fallback'
-          ? 'Because this run executed in Deterministic Fallback mode (0 Gemini agent actions), findings reflect rule-based interaction heuristics rather than Gemini persona reasoning. Evaluation Source: ' + meta.evaluationSourceLabel + '. Research Eligibility: ' + meta.researchEligibilityLabel + '.'
-          : meta.executionMode === 'hybrid'
-            ? `Because this run executed in Hybrid Gemini + Fallback mode (${meta.geminiActions} Gemini action(s), ${meta.fallbackActions} fallback action(s)), Gemini did not drive the entire session and fallback actions cannot verify persona simulation. Therefore this run is excluded from primary pure-Gemini research comparisons. Evaluation Source: ${meta.evaluationSourceLabel}. Research Eligibility: ${meta.researchEligibilityLabel}.`
-            : meta.evaluationSource !== 'gemini'
-              ? `Browser execution used Gemini AI (${meta.geminiActions} Gemini action(s), ${meta.fallbackActions} fallback action(s)), while usability scoring used ${meta.evaluationSourceLabel}. ${meta.researchEligibilityReason} Research Eligibility: ${meta.researchEligibilityLabel}.`
-              : `Findings reflect live Gemini reasoning coupled with observed Playwright browser execution and ${meta.evaluationSourceLabel}. Research Eligibility: ${meta.researchEligibilityLabel}.`) +
+        `Under ${cond.title} with persona ${exp.personaSnapshot.code} (${exp.personaSnapshot.name}), ` +
+        (restriction && meta.geminiActions === 0 && meta.fallbackActions === 0
+          ? `the run stopped safely in ${durationSec}s before AI or fallback action planning because the target website served an external access restriction (${restriction.label}). Access restrictions are recorded as observations and excluded from usability defect scoring. Evaluation Source: ${meta.evaluationSourceLabel}. Research Eligibility: ${meta.researchEligibilityLabel}.`
+          : `the agent achieved a ${exp.metrics.actionSuccessRate}% action success rate over ${exp.metrics.totalActions} action(s) ` +
+            `in ${durationSec}s. ` +
+            (restriction
+              ? `The target website served an external access restriction (${restriction.label}) rather than the live workflow. Access restrictions are recorded as observations and excluded from usability defect scoring. `
+              : mismatch
+                ? `The session identified a Task-Website Mismatch (${mismatch.reason}). This task failure is preserved as an experiment observation and excluded from website usability defect metrics. ${genuineIssues.length} genuine website usability defect(s) were recorded separately. `
+                : `The session surfaced ${exp.metrics.usabilityIssueCount} evidence-grounded website usability defect(s). `) +
+            (meta.executionMode === 'fallback'
+              ? 'Because this run executed in Deterministic Fallback mode (0 Gemini agent actions), findings reflect rule-based interaction heuristics rather than Gemini persona reasoning. Evaluation Source: ' + meta.evaluationSourceLabel + '. Research Eligibility: ' + meta.researchEligibilityLabel + '.'
+              : meta.executionMode === 'hybrid'
+                ? `Because this run executed in Hybrid Gemini + Fallback mode (${meta.geminiActions} Gemini action(s), ${meta.fallbackActions} fallback action(s)), Gemini did not drive the entire session and fallback actions cannot verify persona simulation. Therefore this run is excluded from primary pure-Gemini research comparisons. Evaluation Source: ${meta.evaluationSourceLabel}. Research Eligibility: ${meta.researchEligibilityLabel}.`
+                : meta.evaluationSource !== 'gemini'
+                  ? `Browser execution used Gemini AI (${meta.geminiActions} Gemini action(s), ${meta.fallbackActions} fallback action(s)), while usability scoring used ${meta.evaluationSourceLabel}. ${meta.researchEligibilityReason} Research Eligibility: ${meta.researchEligibilityLabel}.`
+                  : `Findings reflect live Gemini reasoning coupled with observed Playwright browser execution and ${meta.evaluationSourceLabel}. Research Eligibility: ${meta.researchEligibilityLabel}.`)) +
         (meta.informationExtractionStatus === 'incomplete'
           ? ` ${meta.infoExtraction?.verificationNote || 'The browser located the relevant section, but the complete requested definition and key components were not verified. The task is therefore marked Incomplete.'}`
           : ''),

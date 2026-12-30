@@ -29,6 +29,7 @@ import {
 import { renderCampusConnectPage } from './demoCampusConnect.ts';
 import { renderShopSmartPage } from './demoShopSmart.ts';
 import {
+  analyzeActionProgress,
   computeStateFingerprint,
   decideNextAgentAction,
   detectTaskIntent,
@@ -41,9 +42,11 @@ import {
   isGroundedE3Note,
   isGroundedPersonaNote,
   isRegistrationTaskDescription,
+  recordCollectedInfoEntry,
   verifyInfoRetrievalEvidence,
   verifyProductDiscoveryEvidence,
   verifyRegistrationMilestones,
+  type CollectedInfoEntry,
   type InteractiveElementInfo,
   type ObservedProductRecord,
   type PageSnapshot,
@@ -957,7 +960,7 @@ export async function capturePageSnapshot(
     // Scan high-value interactive controls before plain links to avoid hundreds of unnecessary style/rect reads
     const primaryControls = Array.from(
       document.querySelectorAll(
-        'input:not([type="hidden"]), select, textarea, button, [role="button"], [role="searchbox"], [role="combobox"], [role="textbox"]',
+        'input:not([type="hidden"]), select, textarea, button, summary, [role="button"], [role="searchbox"], [role="combobox"], [role="textbox"]',
       ),
     );
     const linkControls = Array.from(document.querySelectorAll('a[href], [role="link"]'));
@@ -991,6 +994,7 @@ export async function capturePageSnapshot(
       isBrandHomeLink: boolean;
       isNewsletterInput: boolean;
       containerHeading?: string;
+      expanded?: boolean;
     }> = [];
 
     for (const node of interactiveNodes) {
@@ -1100,6 +1104,14 @@ export async function capturePageSnapshot(
         roleAttr === 'searchbox' ||
         roleAttr === 'combobox' ||
         Boolean(el.isContentEditable);
+      const ariaExpandedAttr = el.getAttribute('aria-expanded');
+      let expandedState: boolean | undefined;
+      if (ariaExpandedAttr === 'true') expandedState = true;
+      else if (ariaExpandedAttr === 'false') expandedState = false;
+      else if (tag === 'summary' && el.parentElement && el.parentElement.tagName === 'DETAILS') {
+        expandedState = el.parentElement.hasAttribute('open');
+      }
+
       let priority = 1;
       if (isSearchControl && (tag === 'input' || roleAttr === 'searchbox' || roleAttr === 'combobox')) priority = 100;
       else if (isSearchControl && (tag === 'button' || typeAttr === 'submit' || typeAttr === 'image' || roleAttr === 'button')) priority = 95;
@@ -1107,7 +1119,8 @@ export async function capturePageSnapshot(
       else if (isEditableControl && (inModal || inForm)) priority = isRequired ? 90 : 84;
       else if (isEditableControl) priority = 80;
       else if ((tag === 'button' || typeAttr === 'submit' || roleAttr === 'button') && (inModal || inForm)) priority = 75;
-      else if (tag === 'button' || roleAttr === 'button') priority = 60;
+      else if (expandedState === false) priority = 62;
+      else if (tag === 'button' || roleAttr === 'button' || tag === 'summary') priority = 60;
       else if (tag === 'a' && inProductCard && rawText.length > 0 && !/add to (cart|basket|bag)|buy now|wishlist/i.test(rawText)) priority = 58;
       else if (tag === 'a' && rawText.length > 0) priority = inFooter || isBrandHomeLink ? 12 : 25;
 
@@ -1152,6 +1165,7 @@ export async function capturePageSnapshot(
         isBrandHomeLink,
         isNewsletterInput,
         containerHeading,
+        expanded: expandedState,
       });
     }
 
@@ -1190,6 +1204,7 @@ export async function capturePageSnapshot(
         isBrandHomeLink: c.isBrandHomeLink,
         isNewsletterInput: c.isNewsletterInput,
         containerHeading: c.containerHeading,
+        ...(c.expanded !== undefined ? { expanded: c.expanded } : {}),
       };
     });
 
@@ -1649,6 +1664,313 @@ export async function capturePageSnapshot(
       Boolean(document.querySelector('input[autocomplete="cc-number"], input[name*="card"]')) ||
       (lower.includes('credit card') && lower.includes('cvv'));
 
+    const viewportHeight = Math.round(window.innerHeight || 720);
+    const urlHashRaw = (window.location.hash || '').replace(/^#/, '').trim();
+    let decodedHash = urlHashRaw;
+    try {
+      decodedHash = decodeURIComponent(urlHashRaw);
+    } catch {
+      // keep raw hash if percent-encoding is malformed
+    }
+
+    // Viewport-aware & section-aware visible extraction (no nested named helpers — avoids tsx/esbuild __name wrappers in browser context)
+    const contentRoot =
+      document.querySelector('main, article, [role="main"], #content, #main-content') ||
+      document.body;
+    const EXCLUDED_CHROME_SEL =
+      'script, style, noscript, template, svg, nav, footer, [role="navigation"], [role="contentinfo"], .toc, #toc, .table-of-contents, .navbox, .sidebar, .breadcrumb, .cookie-banner';
+
+    const viewportChunks: string[] = [];
+    const seenViewportLines = new Set<string>();
+    let viewportTextLen = 0;
+    if (contentRoot) {
+      const vpNodes = Array.from(
+        contentRoot.querySelectorAll('h1, h2, h3, h4, p, li, dt, dd, blockquote, td, th'),
+      );
+      for (const el of vpNodes) {
+        if (viewportTextLen >= 2200) break;
+        if (el.closest(EXCLUDED_CHROME_SEL)) continue;
+        const htmlEl = el as HTMLElement;
+        if (htmlEl.hidden || htmlEl.getAttribute('aria-hidden') === 'true') continue;
+        const rect = htmlEl.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) continue;
+        if (rect.bottom < 0 || rect.top > viewportHeight) continue;
+        const st = window.getComputedStyle(htmlEl);
+        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+        const txt = (htmlEl.textContent || '').replace(/\[edit\]/gi, '').replace(/\s+/g, ' ').trim();
+        if (!txt || txt.length < 3) continue;
+        const key = txt.slice(0, 90).toLowerCase();
+        if (seenViewportLines.has(key)) continue;
+        seenViewportLines.add(key);
+        viewportChunks.push(txt);
+        viewportTextLen += txt.length + 1;
+      }
+    }
+    const viewportText = viewportChunks.join(' ').trim().slice(0, 2200);
+
+    const headingNodes = Array.from(
+      (contentRoot || document).querySelectorAll('h1, h2, h3'),
+    ).filter((el) => {
+      if (el.closest(EXCLUDED_CHROME_SEL)) return false;
+      const htmlEl = el as HTMLElement;
+      if (htmlEl.hidden || htmlEl.getAttribute('aria-hidden') === 'true') return false;
+      const st = window.getComputedStyle(htmlEl);
+      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      const r = htmlEl.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+
+    const sectionRecords: Array<{
+      el: HTMLElement;
+      id: string;
+      heading: string;
+      level: number;
+      inViewport: boolean;
+      top: number;
+      preview: string;
+      text: string;
+      listItems: string[];
+    }> = [];
+
+    for (let hi = 0; hi < headingNodes.length && hi < 36; hi++) {
+      const hEl = headingNodes[hi] as HTMLElement;
+      const headingText = (hEl.textContent || '')
+        .replace(/\[edit\]/gi, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 120);
+      if (!headingText) continue;
+      const hLevel = Number(hEl.tagName.slice(1)) || 2;
+      const hRect = hEl.getBoundingClientRect();
+      // Resolve anchor ID from heading, inner headline span, or enclosing section/wrapper
+      const innerIdEl = hEl.querySelector('[id]');
+      const closestSection = hEl.closest('section[id], article[id], div[id][role="region"]');
+      const resolvedId = (
+        hEl.id ||
+        innerIdEl?.getAttribute('id') ||
+        (closestSection && closestSection !== contentRoot ? closestSection.id : '') ||
+        ''
+      ).trim();
+
+      // Collect visible paragraphs and list items belonging to this heading's section
+      const secTextParts: string[] = [];
+      const secListItems: string[] = [];
+      let secTextLen = 0;
+      let anyBlockInViewport = hRect.bottom >= 0 && hRect.top <= viewportHeight;
+      const nextHeading = headingNodes[hi + 1] || null;
+      // Handle modern wrappers around headings by stepping from the compact wrapper element if needed
+      let cursorParent: HTMLElement = hEl;
+      if (
+        hEl.parentElement &&
+        hEl.parentElement !== contentRoot &&
+        hEl.parentElement !== document.body &&
+        hEl.parentElement.children.length <= 2 &&
+        (hEl.parentElement.textContent || '').trim().length <= headingText.length + 20
+      ) {
+        cursorParent = hEl.parentElement;
+      }
+      const sectionContainer = hEl.closest('section');
+      const useSectionContainer = Boolean(
+        sectionContainer &&
+          sectionContainer !== contentRoot &&
+          sectionContainer !== document.body &&
+          sectionContainer.querySelectorAll('h1, h2, h3').length <= 1,
+      );
+
+      let scanNodes: Element[] = [];
+      if (useSectionContainer && sectionContainer) {
+        scanNodes = Array.from(sectionContainer.querySelectorAll('p, li, dt, dd, blockquote, tr'));
+      } else {
+        let sib: Element | null = cursorParent.nextElementSibling;
+        let guard = 0;
+        while (sib && guard < 24) {
+          guard += 1;
+          if (sib === nextHeading || (nextHeading && sib.contains(nextHeading))) break;
+          if (/^H[1-3]$/.test(sib.tagName)) {
+            const sibLvl = Number(sib.tagName.slice(1)) || 2;
+            if (sibLvl <= hLevel) break;
+          }
+          if (!sib.closest(EXCLUDED_CHROME_SEL)) {
+            const tagSib = sib.tagName;
+            if (tagSib === 'P' || tagSib === 'BLOCKQUOTE' || tagSib === 'LI' || tagSib === 'DT' || tagSib === 'DD' || tagSib === 'TR') {
+              scanNodes.push(sib);
+            } else {
+              const nested = Array.from(sib.querySelectorAll('p, li, dt, dd, blockquote, tr')).slice(0, 24);
+              for (const n of nested) {
+                if (nextHeading && (n === nextHeading || n.contains(nextHeading))) break;
+                scanNodes.push(n);
+              }
+            }
+          }
+          sib = sib.nextElementSibling;
+        }
+      }
+
+      for (const node of scanNodes) {
+        if (node.closest(EXCLUDED_CHROME_SEL)) continue;
+        const nEl = node as HTMLElement;
+        if (nEl.hidden || nEl.getAttribute('aria-hidden') === 'true') continue;
+        const ns = window.getComputedStyle(nEl);
+        if (ns.display === 'none' || ns.visibility === 'hidden' || Number(ns.opacity) === 0) continue;
+        const nr = nEl.getBoundingClientRect();
+        if (nr.width === 0 || nr.height === 0) continue;
+        if (nr.bottom >= 0 && nr.top <= viewportHeight) anyBlockInViewport = true;
+        if (node.tagName === 'TR') {
+          const cells = Array.from(node.querySelectorAll('th, td'))
+            .map((c) => (c.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean)
+            .slice(0, 6);
+          if (cells.length > 0 && secTextLen < 1600) {
+            const rowTxt = cells.join(' | ');
+            secTextParts.push(rowTxt);
+            secTextLen += rowTxt.length + 1;
+          }
+          continue;
+        }
+        const t = (nEl.textContent || '').replace(/\[edit\]/gi, '').replace(/\s+/g, ' ').trim();
+        if (!t || t.length < 4) continue;
+        if (node.tagName === 'LI') {
+          if (secListItems.length < 12 && t.length <= 220) {
+            secListItems.push(t);
+          }
+          if (secTextLen < 1600) {
+            secTextParts.push(t);
+            secTextLen += t.length + 1;
+          }
+        } else if (secTextLen < 1600) {
+          secTextParts.push(t);
+          secTextLen += t.length + 1;
+        }
+      }
+
+      const secText = secTextParts.join(' ').trim().slice(0, 1600);
+      sectionRecords.push({
+        el: hEl,
+        id: resolvedId,
+        heading: headingText,
+        level: hLevel,
+        inViewport: anyBlockInViewport,
+        top: hRect.top,
+        preview: secText.slice(0, 160),
+        text: secText,
+        listItems: secListItems,
+      });
+    }
+
+    // Determine active section: prefer visible #hash target, otherwise heading/section currently visible at top of viewport
+    let activeRecord: (typeof sectionRecords)[number] | null = null;
+    if (decodedHash) {
+      const hashLower = decodedHash.toLowerCase();
+      activeRecord =
+        sectionRecords.find(
+          (r) => r.id.toLowerCase() === hashLower && r.inViewport,
+        ) ||
+        sectionRecords.find(
+          (r) => r.id.toLowerCase() === hashLower && r.top < viewportHeight * 1.25 && r.top > -viewportHeight * 1.5,
+        ) ||
+        null;
+    }
+    if (!activeRecord) {
+      const inViewRecords = sectionRecords.filter((r) => r.inViewport && (r.text.length >= 20 || r.listItems.length > 0));
+      if (inViewRecords.length > 0) {
+        // Prefer the visible section whose heading is nearest the top of the viewport (preferring h2/h3 over page title h1 when scrolled)
+        activeRecord =
+          inViewRecords.find((r) => r.top >= -120 && r.top <= viewportHeight * 0.55 && r.level >= 2) ||
+          inViewRecords.find((r) => r.top >= -120 && r.top <= viewportHeight * 0.55) ||
+          inViewRecords[0];
+      } else {
+        const passed = sectionRecords.filter((r) => r.top < 0);
+        if (passed.length > 0) activeRecord = passed[passed.length - 1];
+      }
+    }
+
+    const activeSection = activeRecord
+      ? {
+          id: activeRecord.id || undefined,
+          heading: activeRecord.heading,
+          text: activeRecord.text,
+          listItems: activeRecord.listItems,
+          inViewport: activeRecord.inViewport,
+        }
+      : null;
+
+    const sections = sectionRecords
+      .sort((a, b) => Number(b.inViewport) - Number(a.inViewport))
+      .slice(0, 20)
+      .map((r) => ({
+        id: r.id || undefined,
+        heading: r.heading,
+        level: r.level,
+        inViewport: r.inViewport,
+        preview: r.preview,
+        listItemCount: r.listItems.length || undefined,
+      }));
+
+    // Extract visible HTML tables (strictly inline, prioritizing tables currently in viewport)
+    const tableRecords: Array<{
+      caption?: string;
+      headers: string[];
+      rows: string[][];
+      inViewport: boolean;
+    }> = [];
+    if (contentRoot) {
+      const tableNodes = Array.from(contentRoot.querySelectorAll('table'));
+      for (const tbl of tableNodes) {
+        if (tbl.closest(EXCLUDED_CHROME_SEL)) continue;
+        const tEl = tbl as HTMLElement;
+        if (tEl.hidden || tEl.getAttribute('aria-hidden') === 'true') continue;
+        const ts = window.getComputedStyle(tEl);
+        if (ts.display === 'none' || ts.visibility === 'hidden' || Number(ts.opacity) === 0) continue;
+        const tr = tEl.getBoundingClientRect();
+        if (tr.width === 0 || tr.height === 0) continue;
+        const inViewport = tr.bottom >= 0 && tr.top <= viewportHeight;
+        const capEl = tbl.querySelector('caption');
+        let captionText = capEl ? (capEl.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90) : '';
+        if (!captionText) {
+          const prevEl = tbl.previousElementSibling;
+          if (prevEl && /^H[1-4]$/.test(prevEl.tagName)) {
+            captionText = (prevEl.textContent || '').replace(/\[edit\]/gi, '').replace(/\s+/g, ' ').trim().slice(0, 90);
+          }
+        }
+        const allTr = Array.from(tbl.querySelectorAll('tr')).filter((row) => {
+          const rEl = row as HTMLElement;
+          if (rEl.hidden || rEl.getAttribute('aria-hidden') === 'true') return false;
+          const rs = window.getComputedStyle(rEl);
+          return rs.display !== 'none' && rs.visibility !== 'hidden';
+        });
+        if (allTr.length === 0) continue;
+        let headers: string[] = [];
+        let dataStartIdx = 0;
+        const firstRowTh = Array.from(allTr[0].querySelectorAll('th'));
+        if (firstRowTh.length > 0 && allTr[0].querySelectorAll('td').length === 0) {
+          headers = firstRowTh
+            .map((h) => (h.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 40))
+            .filter(Boolean)
+            .slice(0, 6);
+          dataStartIdx = 1;
+        }
+        const rows: string[][] = [];
+        for (let ri = dataStartIdx; ri < allTr.length && rows.length < 8; ri++) {
+          const cells = Array.from(allTr[ri].querySelectorAll('th, td'))
+            .map((c) => (c.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90))
+            .slice(0, 6);
+          if (cells.some((c) => c.length > 0)) {
+            rows.push(cells);
+          }
+        }
+        if (rows.length > 0) {
+          tableRecords.push({
+            ...(captionText ? { caption: captionText } : {}),
+            headers,
+            rows,
+            inViewport,
+          });
+        }
+      }
+      tableRecords.sort((a, b) => Number(b.inViewport) - Number(a.inViewport));
+    }
+    const tables = tableRecords.slice(0, 3);
+
     return {
       url: window.location.href,
       title: document.title || '',
@@ -1667,6 +1989,12 @@ export async function capturePageSnapshot(
       hasPaymentForm,
       scrollY: Math.round(window.scrollY || 0),
       scrollHeight: Math.round(document.documentElement.scrollHeight || 0),
+      viewportHeight,
+      urlHash: decodedHash || undefined,
+      viewportText,
+      activeSection,
+      sections,
+      ...(tables.length > 0 ? { tables } : {}),
     };
   }, httpStatus);
 
@@ -1804,6 +2132,11 @@ async function executeExperimentLoop(
   const executionTrace: ExecutionTrace = {
     geminiConfigured: isGeminiKeyConfigured(),
     geminiModel: getConfiguredModel(),
+    primaryModel: getConfiguredModel(),
+    modelSwitched: false,
+    modelSwitchReason: null,
+    apiAttempts: [],
+    taskConstraintsSummary: taskIntent.constraintsSummary ?? null,
     geminiCallsAttempted: 0,
     geminiCallsSucceeded: 0,
     geminiActionDecisions: 0,
@@ -1887,6 +2220,7 @@ async function executeExperimentLoop(
       cumulativeGeminiPromptPrepMs: 0,
       cumulativeGeminiNetworkMs: 0,
       cumulativeGeminiParseMs: 0,
+      cumulativeGeminiRetryDelayMs: 0,
       cumulativeActionValidationMs: 0,
       cumulativeLocatorDetectionMs: 0,
       cumulativeBrowserInteractionMs: 0,
@@ -2044,9 +2378,10 @@ async function executeExperimentLoop(
     const acquired = await acquireBrowserInstance();
     browser = acquired.browser;
     browserAcquired = true;
+    const chromiumVersion = browser.version() || '136.0.0.0';
     context = await browser.newContext({
       viewport: { width: 1280, height: 720 },
-      userAgent: 'SyntheticUserLab/1.0 (Academic Usability Research Bot)',
+      userAgent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/${chromiumVersion} Safari/537.36 SyntheticUserLab/1.0 (Academic Usability Research)`,
       ignoreHTTPSErrors: false,
     });
     context.setDefaultTimeout(10000);
@@ -2320,8 +2655,9 @@ async function executeExperimentLoop(
       throw new Error(stopReason);
     }
 
-    // Track repeated signatures for loop detection & bounded DOM recovery
+    // Track repeated signatures for loop detection, collected info evidence, & bounded DOM recovery
     const recentSignatures: string[] = [];
+    const collectedInfoEntries: CollectedInfoEntry[] = [];
     let domRecoveryAttempts = 0;
 
     for (let step = 2; step <= input.maxSteps + 1; step++) {
@@ -2600,6 +2936,53 @@ async function executeExperimentLoop(
         recordObservedProductDetail(snapshot.productDetail, displayUrl);
       }
 
+      if (taskIntent.kind === 'information_retrieval') {
+        recordCollectedInfoEntry(collectedInfoEntries, { ...snapshot, url: displayUrl }, input.taskDescription);
+      }
+
+      // Universal progress & loop check before spending another Gemini call or step
+      const progressAnalysis = analyzeActionProgress({
+        taskDescription: input.taskDescription,
+        snapshot,
+        history: recordedActions,
+        taskIntent,
+      });
+      if (progressAnalysis.shouldHalt) {
+        if (taskIntent.kind === 'information_retrieval' && !executionTrace.infoExtraction) {
+          const haltInfoCheck = verifyInfoRetrievalEvidence({
+            taskDescription: input.taskDescription,
+            snapshot,
+            collectedInfo: collectedInfoEntries,
+            isFallback: geminiCircuitOpen || geminiRateLimited,
+          });
+          executionTrace.infoExtraction = haltInfoCheck.record;
+        }
+        const shot = await getOrCaptureScreenshot(page, displayUrl, snapshot.scrollY);
+        const haltMsg =
+          progressAnalysis.haltReason ||
+          'Loop detection halted repeated non-progressing actions to avoid exhausting the step budget.';
+        pushAction({
+          actionNumber: step,
+          actionType: 'stop',
+          targetElement: snapshot.activeSection?.heading || 'Non-progressing loop',
+          reasoningSummary: haltMsg,
+          observation: `consecutiveScrolls=${progressAnalysis.consecutiveScrolls}, sameAnchorRepeats=${progressAnalysis.consecutiveSameAnchorClicks}, unchangedSearches=${progressAnalysis.repeatedUnchangedSearches}, unchangedClicks=${progressAnalysis.repeatedUnchangedClicks}, activeSection="${snapshot.activeSection?.heading || 'none'}" (${snapshot.activeSection?.text?.length || 0} chars).`,
+          status: 'skipped',
+          decisionSource: 'browser_layer',
+          timestamp: new Date().toISOString(),
+          pageUrl: displayUrl,
+          pageTitle: snapshot.title,
+          screenshotRef: shot,
+          errorDetails: 'Stopped safely after non-progressing repeated actions.',
+          durationMs: Date.now() - stepStart,
+        });
+        finalStatus = 'incomplete';
+        stopReason = executionTrace.infoExtraction?.verificationNote
+          ? `${haltMsg} ${executionTrace.infoExtraction.verificationNote}`
+          : haltMsg;
+        break;
+      }
+
       const geminiStart = Date.now();
       const usingFallbackNow = geminiCircuitOpen || geminiRateLimited;
       syncLiveProgress({
@@ -2624,6 +3007,8 @@ async function executeExperimentLoop(
         forceFallback: usingFallbackNow,
         observedProducts,
         taskIntent,
+        progressWarning: progressAnalysis.shouldWarn ? progressAnalysis.warningMessage : null,
+        collectedInfo: collectedInfoEntries,
         deadlineAtMs: sessionDeadlineAtMs,
         signal,
       });
@@ -2633,6 +3018,7 @@ async function executeExperimentLoop(
       const promptPrepMs = meta?.promptPrepMs ?? 0;
       const networkMs = meta?.attempted ? (meta.networkLatencyMs ?? meta.latencyMs ?? geminiDurationMs) : 0;
       const parseMs = meta?.parseMs ?? 0;
+      const retryDelayMs = meta?.retryDelayMs ?? 0;
       const validationMs = meta?.validationMs ?? 0;
       const stepGeminiTotalMs = meta?.attempted ? (meta.latencyMs ?? geminiDurationMs) : 0;
       syncLiveProgress(
@@ -2645,6 +3031,7 @@ async function executeExperimentLoop(
           cumulativeGeminiNetworkMs: (liveProgress.cumulativeGeminiNetworkMs ?? 0) + networkMs,
           geminiParseDurationMs: parseMs,
           cumulativeGeminiParseMs: (liveProgress.cumulativeGeminiParseMs ?? 0) + parseMs,
+          cumulativeGeminiRetryDelayMs: (liveProgress.cumulativeGeminiRetryDelayMs ?? 0) + retryDelayMs,
           actionValidationDurationMs: validationMs,
           cumulativeActionValidationMs: (liveProgress.cumulativeActionValidationMs ?? 0) + validationMs,
           ...(meta?.promptChars ? { promptCharsLast: meta.promptChars } : {}),
@@ -2662,6 +3049,19 @@ async function executeExperimentLoop(
         executionTrace.geminiCallsAttempted += 1;
         executionTrace.lastApiStatus = decision.apiMeta.status;
         executionTrace.lastApiError = decision.apiMeta.error;
+        if (decision.apiMeta.attempts?.length) {
+          executionTrace.apiAttempts = [
+            ...(executionTrace.apiAttempts ?? []),
+            ...decision.apiMeta.attempts,
+          ].slice(-30);
+        }
+        if (decision.apiMeta.modelSwitched) {
+          executionTrace.modelSwitched = true;
+          executionTrace.modelSwitchReason = decision.apiMeta.modelSwitchReason ?? null;
+          if (decision.apiMeta.model) {
+            executionTrace.geminiModel = decision.apiMeta.model;
+          }
+        }
         if (decision.apiMeta.retryWindow) {
           executionTrace.retryWindow = decision.apiMeta.retryWindow;
         }
@@ -2807,6 +3207,7 @@ async function executeExperimentLoop(
             extractedSummary: decision.extractedSummary,
             supportingText: decision.supportingText,
             reasoningSummary: decision.reasoningSummary,
+            collectedInfo: collectedInfoEntries,
             isFallback: decision.executionMode !== 'gemini',
           });
           executionTrace.infoExtraction = infoCheck.record;
@@ -3105,10 +3506,34 @@ async function executeExperimentLoop(
         if (execType === 'click' && decision.targetRefId) {
           const urlBeforeClick = page.url();
           const clickedMeta = snapshot.interactiveElements.find((e) => e.refId === decision.targetRefId);
+          const rawClickHref = (clickedMeta?.href || '').trim();
+          let isSameDocAnchorClick = false;
+          let targetAnchorHash = '';
+          if (rawClickHref.startsWith('#') && rawClickHref.length > 1) {
+            isSameDocAnchorClick = true;
+            targetAnchorHash = rawClickHref.slice(1);
+          } else if (rawClickHref && rawClickHref.includes('#')) {
+            try {
+              const curU = new URL(urlBeforeClick);
+              const nextU = new URL(rawClickHref, urlBeforeClick);
+              if (
+                nextU.origin === curU.origin &&
+                nextU.pathname === curU.pathname &&
+                nextU.search === curU.search &&
+                nextU.hash.length > 1
+              ) {
+                isSameDocAnchorClick = true;
+                targetAnchorHash = nextU.hash.slice(1);
+              }
+            } catch {
+              // ignore malformed href
+            }
+          }
           const mayOpenPopup =
-            clickedMeta?.tag === 'a' ||
-            clickedMeta?.role === 'link' ||
-            !clickedMeta;
+            !isSameDocAnchorClick &&
+            (clickedMeta?.tag === 'a' ||
+              clickedMeta?.role === 'link' ||
+              !clickedMeta);
           const isToggleControl =
             clickedMeta?.type === 'checkbox' || clickedMeta?.type === 'radio';
 
@@ -3131,7 +3556,7 @@ async function executeExperimentLoop(
           const pagesBefore = new Set(context.pages());
           let popupPage: Page | null = null;
           let detectedModalOrAlert = false;
-          const sameTabTimeoutMs = isToggleControl ? 350 : mayOpenPopup ? 1300 : 650;
+          const sameTabTimeoutMs = isSameDocAnchorClick ? 450 : isToggleControl ? 350 : mayOpenPopup ? 1300 : 650;
           const sameTabChangePromise = page
             .waitForFunction(
               (prevUrl: string) =>
@@ -3220,7 +3645,20 @@ async function executeExperimentLoop(
             }
           } else {
             const urlChangedNow = page.url() !== urlBeforeClick;
-            if (urlChangedNow) {
+            if (isSameDocAnchorClick) {
+              // Allow smooth/in-page anchor scroll to settle, then immediately capture destination section snapshot
+              await page.waitForTimeout(180);
+              const afterAnchorSnap = await capturePageSnapshot(page, { httpStatus: lastHttpStatus }).catch(() => null);
+              if (afterAnchorSnap) {
+                cachedNextSnapshot = afterAnchorSnap;
+                const activeLabel = afterAnchorSnap.activeSection
+                  ? ` Active section in view: "${afterAnchorSnap.activeSection.heading}" (${afterAnchorSnap.activeSection.text.length} chars, ${afterAnchorSnap.activeSection.listItems.length} list items).`
+                  : '';
+                actionObservation = `Jumped to in-page section #${targetAnchorHash || afterAnchorSnap.urlHash || 'section'} (scroll ${beforeScrollY}→${afterAnchorSnap.scrollY}px).${activeLabel} Read ACTIVE SECTION / VIEWPORT TEXT before scrolling.`.trim();
+              } else {
+                actionObservation = `Jumped to in-page section #${targetAnchorHash || 'section'}. ${actionObservation}`.trim();
+              }
+            } else if (urlChangedNow) {
               await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => {});
               await waitForPageReady(page, { maxWaitMs: input.isDemoTarget ? 250 : 750, pollIntervalMs: 100 });
             } else if (sameTabOutcome === 'same_tab') {
@@ -3241,7 +3679,7 @@ async function executeExperimentLoop(
             if (isNowChecked !== null) {
               actionObservation = `Verified checked=${isNowChecked}. ${actionObservation}`.trim();
             }
-          } else if (!popupPage && actionStatus === 'success') {
+          } else if (!popupPage && !isSameDocAnchorClick && actionStatus === 'success') {
             const urlAfterClick = page.url();
             const displayAfterClick = input.isDemoTarget
               ? urlAfterClick.replace(demoOrigin, demoDisplayOrigin)
@@ -3364,10 +3802,21 @@ async function executeExperimentLoop(
           const newHeight = afterScrollSnap.scrollHeight > beforeHeight;
           const newText = afterScrollSnap.bodyExcerpt.length > beforeBodyLen + 20;
           const newControls = afterScrollSnap.interactiveElements.length > beforeElementCount;
-          if (movedPx === 0 && !newHeight && !newText && !newControls) {
-            actionObservation = `No new content revealed (scroll position unchanged at ${afterScrollSnap.scrollY}/${afterScrollSnap.scrollHeight}px, ${afterScrollSnap.interactiveElements.length} controls).`;
+          const prevSecHeading = snapshot.activeSection?.heading || '';
+          const nextSecHeading = afterScrollSnap.activeSection?.heading || '';
+          const newSectionRevealed = Boolean(nextSecHeading && nextSecHeading !== prevSecHeading);
+          const prevVpHead = (snapshot.viewportText || '').slice(0, 120);
+          const nextVpHead = (afterScrollSnap.viewportText || '').slice(0, 120);
+          const newViewportText = Boolean(nextVpHead && nextVpHead !== prevVpHead);
+          const reachedBottom =
+            afterScrollSnap.scrollHeight > 0 &&
+            afterScrollSnap.scrollY + (afterScrollSnap.viewportHeight || 720) >= afterScrollSnap.scrollHeight - 40;
+          if (movedPx === 0 && !newHeight && !newText && !newControls && !newViewportText) {
+            actionObservation = `No new content revealed (scroll position unchanged at ${afterScrollSnap.scrollY}/${afterScrollSnap.scrollHeight}px${nextSecHeading ? `, still in "${nextSecHeading}"` : ''}).`;
+          } else if (newSectionRevealed) {
+            actionObservation = `Scrolled ${beforeScrollY}→${afterScrollSnap.scrollY}px (height ${afterScrollSnap.scrollHeight}px). New section in view: "${nextSecHeading}" (${afterScrollSnap.activeSection?.text?.length || 0} chars, ${afterScrollSnap.activeSection?.listItems?.length || 0} list items).${reachedBottom ? ' Reached bottom.' : ''}`;
           } else {
-            actionObservation = `Scrolled ${beforeScrollY}→${afterScrollSnap.scrollY}px (height ${afterScrollSnap.scrollHeight}px, ${afterScrollSnap.interactiveElements.length} visible controls).`;
+            actionObservation = `Scrolled ${beforeScrollY}→${afterScrollSnap.scrollY}px (height ${afterScrollSnap.scrollHeight}px, ${nextSecHeading ? `same section "${nextSecHeading}"` : 'no new heading'}${newViewportText ? ', viewport updated' : ', no new content'}${reachedBottom ? ', reached bottom' : ''}).`;
           }
         } else if (execType === 'press') {
           const allowedKeys = new Set(['Enter', 'Escape', 'Tab', 'ArrowDown', 'ArrowUp', 'PageDown', 'PageUp']);
@@ -3479,11 +3928,17 @@ async function executeExperimentLoop(
         ? page.url().replace(demoOrigin, demoDisplayOrigin)
         : page.url();
       const afterScrollY = precapturedSnap?.scrollY ?? cachedNextSnapshot?.scrollY ?? snapshot.scrollY;
+      const afterVpHead = (precapturedSnap?.viewportText ?? cachedNextSnapshot?.viewportText ?? '').slice(0, 120);
+      const beforeVpHead = (snapshot.viewportText ?? '').slice(0, 120);
+      const domViewportUnchanged = afterVpHead === beforeVpHead && !precapturedSnap?.hasOpenModal && !cachedNextSnapshot?.hasOpenModal;
       const canReuseScreenshot =
         Boolean(lastFreshScreenshot?.dataUrl) &&
         lastFreshScreenshot?.url === afterUrl &&
         lastFreshScreenshot?.scrollY === afterScrollY &&
-        (execType === 'inspect' || execType === 'wait' || (actionStatus === 'failed' && !precapturedSnap?.hasOpenModal));
+        (execType === 'inspect' ||
+          execType === 'wait' ||
+          (execType === 'scroll' && domViewportUnchanged) ||
+          (actionStatus === 'failed' && !precapturedSnap?.hasOpenModal));
 
       let afterShot: string | null = null;
       if (canReuseScreenshot) {
@@ -3564,8 +4019,20 @@ async function executeExperimentLoop(
       });
 
       if (step === input.maxSteps + 1) {
+        if (taskIntent.kind === 'information_retrieval' && !executionTrace.infoExtraction) {
+          const finalSnapForInfo = precapturedSnap || cachedNextSnapshot || snapshot;
+          const endInfoCheck = verifyInfoRetrievalEvidence({
+            taskDescription: input.taskDescription,
+            snapshot: finalSnapForInfo,
+            collectedInfo: collectedInfoEntries,
+            isFallback: geminiCircuitOpen || geminiRateLimited || geminiActionCount === 0,
+          });
+          executionTrace.infoExtraction = endInfoCheck.record;
+        }
         finalStatus = 'incomplete';
-        stopReason = `Reached configured maximum step limit (${input.maxSteps} agent actions) without confirmed completion.`;
+        stopReason = executionTrace.infoExtraction?.verificationNote
+          ? `Reached configured maximum step limit (${input.maxSteps} agent actions) without confirmed completion. ${executionTrace.infoExtraction.verificationNote}`
+          : `Reached configured maximum step limit (${input.maxSteps} agent actions) without confirmed completion.`;
       }
     }
   } catch (err) {
@@ -3698,6 +4165,28 @@ async function executeExperimentLoop(
     executionTrace.geminiCallsAttempted += 1;
     executionTrace.lastApiStatus = evalResult.apiMeta.status;
     executionTrace.lastApiError = evalResult.apiMeta.error;
+    if (evalResult.apiMeta.attempts?.length) {
+      executionTrace.apiAttempts = [
+        ...(executionTrace.apiAttempts ?? []),
+        ...evalResult.apiMeta.attempts,
+      ].slice(-30);
+    }
+    if (evalResult.apiMeta.modelSwitched) {
+      executionTrace.modelSwitched = true;
+      executionTrace.modelSwitchReason = evalResult.apiMeta.modelSwitchReason ?? null;
+      if (evalResult.apiMeta.model) {
+        executionTrace.geminiModel = evalResult.apiMeta.model;
+      }
+    }
+    if (evalResult.apiMeta.retryDelayMs) {
+      syncLiveProgress(
+        {
+          cumulativeGeminiRetryDelayMs:
+            (liveProgress.cumulativeGeminiRetryDelayMs ?? 0) + evalResult.apiMeta.retryDelayMs,
+        },
+        { persist: false, emit: false },
+      );
+    }
     if (evalResult.apiMeta.retryWindow) {
       executionTrace.retryWindow = evalResult.apiMeta.retryWindow;
     }

@@ -475,7 +475,9 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
           <p className="text-[#6e3f38]">
             {experiment.accessRestriction.kind === 'external_rate_limit'
               ? 'This HTTP 429 rate limit originates from the target website itself. The runner performs at most one respectful cooldown retry, never clicks repeated product links after confirmed rate limiting, and never fabricates unvisited product-detail inspections. Any visible search-result cards captured before the block are preserved separately as listing-level evidence.'
-              : 'This block originates from the target website\u2019s own anti-bot edge server and cannot be bypassed from a cloud browser without defeating CAPTCHAs or access controls. Test an accessible public site or sandbox (such as CampusConnect, WebScraper Laptops, Books to Scrape, or Wikipedia) to run full autonomous interaction and heuristic scoring.'}
+              : experiment.accessRestriction.kind === 'maintenance_downtime'
+                ? 'This response indicates either genuine site maintenance or a CDN edge server (such as Akamai) serving a cached maintenance error page to cloud datacenter IPs. Access restrictions cannot be bypassed from a cloud browser without defeating edge controls. Test an accessible public site or built-in sandbox (such as CampusConnect, ShopSmart, WebScraper Laptops, Books to Scrape, or Wikipedia) to run full autonomous interaction and heuristic scoring.'
+                : 'This block originates from the target website\u2019s own anti-bot edge server and cannot be bypassed from a cloud browser without defeating CAPTCHAs or access controls. Test an accessible public site or sandbox (such as CampusConnect, ShopSmart, WebScraper Laptops, Books to Scrape, or Wikipedia) to run full autonomous interaction and heuristic scoring.'}
           </p>
         </div>
       )}
@@ -627,14 +629,18 @@ export const LiveMonitorPage: React.FC<LiveMonitorPageProps> = ({
                     : 'Initializing Chromium'
                   : experiment.taskMismatch?.detected
                     ? `Task-Website Mismatch · ${experiment.metrics.usabilityIssueCount} defect(s)`
-                    : `Finished with ${experiment.metrics.usabilityIssueCount} defect(s)`
+                    : experiment.accessRestriction
+                      ? `Blocked by access restriction · ${experiment.metrics.usabilityIssueCount} defect(s)`
+                      : `Finished with ${experiment.metrics.usabilityIssueCount} defect(s)`
               }
             />
             <dl className="mt-4 pt-4 border-t border-[#efe5d8] grid grid-cols-2 gap-3 text-xs">
               <div>
                 <dt className="text-[#7d6554]">Action Success</dt>
                 <dd className="text-base font-semibold tabular-nums text-[#261a13]">
-                  {experiment.metrics.actionSuccessRate}%
+                  {experiment.accessRestriction && meta.geminiActions === 0 && meta.fallbackActions === 0
+                    ? 'N/A'
+                    : `${experiment.metrics.actionSuccessRate}%`}
                 </dd>
               </div>
               <div>

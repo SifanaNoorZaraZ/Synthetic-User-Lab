@@ -27,6 +27,8 @@ import {
 } from '../server/db.ts';
 import { renderCampusConnectPage } from '../server/demoCampusConnect.ts';
 import {
+  analyzeActionProgress,
+  assessInfoTaskProgress,
   buildActionPromptPayload,
   buildDeterministicHeuristicEvaluation,
   buildPersonaConditionSystemPrompt,
@@ -40,9 +42,11 @@ import {
   extractBudgetConstraint,
   extractRetryWindow,
   extractSearchQueryFromTask,
+  formatTableSummaryLine,
   getInFlightGeminiRequestCount,
   parseRetryWindowToMs,
   findSearchControls,
+  getConfiguredFallbackModel,
   getConfiguredModel,
   getGeminiActionThinkingLevel,
   getGeminiEvalThinkingLevel,
@@ -57,11 +61,13 @@ import {
   isSearchTaskDescription,
   parsePriceValue,
   rankProductsForTask,
+  recordCollectedInfoEntry,
   resetGeminiCooldownForTesting,
   validateAgentDecision,
   verifyInfoRetrievalEvidence,
   verifyProductDiscoveryEvidence,
   verifyRegistrationMilestones,
+  type CollectedInfoEntry,
   type ObservedProductRecord,
 } from '../server/gemini.ts';
 import { buildResearchReport } from '../server/reports.ts';
@@ -1458,6 +1464,8 @@ describe('Synthetic User Lab Backend API & Security', () => {
       assert.ok(maintEval.scores.every((s) => s.score === 0), 'Maintenance page must be marked score=0 (Not scored)');
       assert.match(maintEval.summary, /site maintenance/i);
       assert.match(maintEval.summary, /access restriction/i);
+      assert.match(maintEval.summary, /Evaluation Unavailable/);
+      assert.doesNotMatch(maintEval.summary, /Fallback Rule-Based Evaluation/);
 
       // 2. WAF / Akamai Access Denied interstitial (HTTP 403)
       await page.setContent(`
@@ -6201,6 +6209,711 @@ describe('Synthetic User Lab Backend API & Security', () => {
       assert.equal(ceRes.verifiedValue, 'Hello world');
     } finally {
       await browser.close();
+    }
+  });
+
+  it('52. Tracks per-attempt Gemini error sources & retry delays, disables silent model switching, preserves budget constraints universally, and protects research integrity', async () => {
+    // 1. No silent model switching when GEMINI_FALLBACK_MODEL is unset
+    const prevFallbackModel = process.env.GEMINI_FALLBACK_MODEL;
+    try {
+      delete process.env.GEMINI_FALLBACK_MODEL;
+      assert.equal(getConfiguredFallbackModel(), null);
+      process.env.GEMINI_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+      assert.equal(getConfiguredFallbackModel(), 'gemini-3.5-flash-lite');
+    } finally {
+      if (prevFallbackModel === undefined) delete process.env.GEMINI_FALLBACK_MODEL;
+      else process.env.GEMINI_FALLBACK_MODEL = prevFallbackModel;
+    }
+
+    // 2. Per-attempt telemetry separates upstream HTTP 503 vs recovery success & records retryDelayMs separately
+    let upstreamCalls = 0;
+    const recovered = await executeGeminiJsonWithPolicy<{ ok: boolean }>({
+      model: 'primary-test-model',
+      stage: 'action',
+      maxRetries: 2,
+      retryBaseDelayMs: 10,
+      maxDelayMs: 30,
+      jitterFn: () => 0.5,
+      executor: async () => {
+        upstreamCalls += 1;
+        if (upstreamCalls === 1) {
+          const err = new Error('503 Service Unavailable: model is experiencing high demand') as Error & {
+            status: number;
+            headers: Headers;
+          };
+          err.status = 503;
+          err.headers = new Headers({ 'retry-after': '120' }); // Large header must be capped safely on action stage
+          throw err;
+        }
+        return { output_text: JSON.stringify({ ok: true }) };
+      },
+    });
+    assert.ok('data' in recovered && recovered.data.ok === true);
+    assert.equal(recovered.attemptsMade, 2);
+    assert.ok(Array.isArray(recovered.apiMeta.attempts) && recovered.apiMeta.attempts.length === 2);
+    assert.equal(recovered.apiMeta.attempts![0].errorSource, 'upstream');
+    assert.equal(recovered.apiMeta.attempts![0].httpStatus, 503);
+    assert.equal(recovered.apiMeta.attempts![0].retryDelayAfterMs, 30, 'Action-stage Retry-After must be capped at maxDelayMs');
+    assert.equal(recovered.apiMeta.attempts![1].errorSource, 'none');
+    assert.equal(recovered.apiMeta.attempts![1].status, 'ok');
+    assert.equal(recovered.apiMeta.retryDelayMs, 30);
+
+    // 3. Application-level malformed JSON is classified as errorSource="application", distinct from upstream 503
+    const badJson = await executeGeminiJsonWithPolicy<{ ok: boolean }>({
+      model: 'primary-test-model',
+      stage: 'action',
+      maxRetries: 0,
+      executor: async () => ({ output_text: 'not valid json {{{' }),
+    });
+    assert.ok('error' in badJson);
+    assert.equal(badJson.apiMeta.attempts?.length, 1);
+    assert.equal(badJson.apiMeta.attempts![0].errorSource, 'application');
+    assert.equal(badJson.apiMeta.attempts![0].status, 'invalid_response');
+
+    // 4. Exhausted upstream 503 respects bounded maxRetries and never retries indefinitely
+    let always503Calls = 0;
+    const exhausted = await executeGeminiJsonWithPolicy<{ ok: boolean }>({
+      model: 'primary-test-model',
+      stage: 'action',
+      maxRetries: 1,
+      retryBaseDelayMs: 5,
+      maxDelayMs: 10,
+      jitterFn: () => 0.5,
+      executor: async () => {
+        always503Calls += 1;
+        const err = new Error('UNAVAILABLE: upstream overloaded') as Error & { status: number };
+        err.status = 503;
+        throw err;
+      },
+    });
+    assert.ok('error' in exhausted);
+    assert.equal(always503Calls, 2);
+    assert.equal(exhausted.apiMeta.status, 'upstream_error');
+    assert.equal(exhausted.apiMeta.attempts?.length, 2);
+    assert.ok(exhausted.apiMeta.attempts!.every((a) => a.errorSource === 'upstream'));
+
+    // 5. Task intent preserves budget constraints and injects CONSTRAINTS line into Gemini prompt
+    const taskDesc = 'Find me lipsticks under 500';
+    const intent = detectTaskIntent(taskDesc);
+    assert.equal(intent.kind, 'product_discovery');
+    assert.equal(intent.budgetMaxPrice, 500);
+    assert.ok(intent.constraintsSummary?.includes('500'));
+
+    const searchPageSnap = {
+      url: 'https://shop.example.org/',
+      title: 'Example Store',
+      headings: ['Featured Products'],
+      bodyExcerpt: 'Browse our catalog using the search box.',
+      interactiveElements: [
+        { refId: 'el_search', tag: 'input', type: 'search', id: 'q', placeholder: 'Search products', text: '', isSearchControl: true, priority: 90 },
+        { refId: 'el_btn', tag: 'button', type: 'submit', id: 'go', text: 'Search', isSearchControl: true, priority: 85 },
+      ],
+      productListings: [],
+      visibleErrors: [],
+      hasCaptchaOrBlock: false,
+      hasLoginWall: false,
+      hasPaymentForm: false,
+      scrollY: 0,
+      scrollHeight: 900,
+    };
+    const promptPayload = buildActionPromptPayload({
+      taskDescription: taskDesc,
+      condition: 'E2',
+      persona: DEFAULT_PERSONAS[0],
+      snapshot: searchPageSnap,
+      history: [],
+      stepNumber: 1,
+      maxSteps: 8,
+      observedProducts: [],
+      taskIntent: intent,
+    });
+    assert.ok(promptPayload.includes('CONSTRAINTS: budget <= 500'), 'Prompt must surface explicit budget constraint');
+
+    // 6. Fallback search action preserves budget constraint in reasoning & observation
+    const typeDecision = decideFallbackAction({
+      taskDescription: taskDesc,
+      condition: 'E2',
+      persona: DEFAULT_PERSONAS[0],
+      snapshot: searchPageSnap,
+      history: [],
+      observedProducts: [],
+    });
+    assert.equal(typeDecision.executionMode, 'fallback');
+    assert.equal(typeDecision.actionType, 'type');
+    assert.ok(typeDecision.reasoningSummary.includes('budget <= 500'));
+    assert.ok(typeDecision.observation.includes('budget <= 500'));
+
+    // 7. Fallback MUST refuse taskAppearsComplete=true when matching items only exceed budget cap
+    const overBudgetResultsSnap = {
+      ...searchPageSnap,
+      url: 'https://shop.example.org/search?q=lipstick',
+      title: 'Search Results: lipstick',
+      scrollY: 800,
+      scrollHeight: 900,
+      productListings: [
+        { title: 'Velvet Matte Lipstick', price: '₹799', rating: '4.5' },
+        { title: 'Luxury Satin Lipstick', price: '₹999', rating: '4.7' },
+      ],
+    };
+    const overBudgetDecision = decideFallbackAction({
+      taskDescription: taskDesc,
+      condition: 'E2',
+      persona: DEFAULT_PERSONAS[0],
+      snapshot: overBudgetResultsSnap,
+      history: [{
+        actionNumber: 1,
+        actionType: 'type',
+        targetElement: 'Search products',
+        inputValue: 'lipstick',
+        reasoningSummary: 'Entered lipstick',
+        observation: 'ok',
+        status: 'success',
+        timestamp: new Date().toISOString(),
+        pageUrl: searchPageSnap.url,
+      }],
+      observedProducts: [],
+    });
+    assert.equal(overBudgetDecision.taskAppearsComplete, false, 'Must never complete when only over-budget items are visible');
+    assert.match(overBudgetDecision.reasoningSummary, /budget cap <= 500|exceeded/i);
+
+    // 8. When an in-budget match exists alongside over-budget items, only qualifying matches count
+    const mixedBudgetDecision = decideFallbackAction({
+      taskDescription: taskDesc,
+      condition: 'E2',
+      persona: DEFAULT_PERSONAS[0],
+      snapshot: {
+        ...overBudgetResultsSnap,
+        productListings: [
+          { title: 'Velvet Matte Lipstick', price: '₹799', rating: '4.5' },
+          { title: 'Daily Tint Lipstick', price: '₹349', rating: '4.2' },
+        ],
+      },
+      history: [{
+        actionNumber: 1,
+        actionType: 'type',
+        targetElement: 'Search products',
+        inputValue: 'lipstick',
+        reasoningSummary: 'Entered lipstick',
+        observation: 'ok',
+        status: 'success',
+        timestamp: new Date().toISOString(),
+        pageUrl: searchPageSnap.url,
+      }],
+      observedProducts: [],
+    });
+    assert.equal(mixedBudgetDecision.taskAppearsComplete, true);
+    assert.ok(mixedBudgetDecision.completionEvidence?.includes('Daily Tint Lipstick'));
+    assert.ok(!mixedBudgetDecision.completionEvidence?.includes('Velvet Matte Lipstick'));
+
+    // 9. Universal task intents + all conditions (E1/E2/E3) & personas (P1-P4)
+    const universalTasks = [
+      { task: 'Find wireless headphones under 2500', expectedKind: 'product_discovery' },
+      { task: 'Summarize the key components of solar energy on this page', expectedKind: 'information_retrieval' },
+      { task: 'Check admission eligibility and tuition deadline on college portal', expectedKind: 'information_retrieval' },
+      { task: 'Complete the workshop registration form with dummy details', expectedKind: 'form_completion' },
+      { task: 'Browse campus dashboard notifications and news updates', expectedKind: 'information_retrieval' },
+      { task: 'Open the pricing plans section in this web app', expectedKind: 'information_retrieval' },
+    ];
+    for (const item of universalTasks) {
+      const detected = detectTaskIntent(item.task);
+      assert.equal(detected.kind, item.expectedKind, `Unexpected intent for "${item.task}"`);
+    }
+    for (const cond of ['E1', 'E2', 'E3'] as const) {
+      for (const persona of DEFAULT_PERSONAS) {
+        const prompt = buildActionPromptPayload({
+          taskDescription: taskDesc,
+          condition: cond,
+          persona,
+          snapshot: searchPageSnap,
+          history: [],
+          stepNumber: 1,
+          maxSteps: 6,
+          observedProducts: [],
+          taskIntent: intent,
+        });
+        assert.ok(prompt.includes('CONSTRAINTS: budget <= 500'));
+        assert.ok(prompt.includes(`COND: ${cond}`));
+        if (cond !== 'E1') assert.ok(prompt.includes(persona.code));
+      }
+    }
+  });
+
+  it('53. Universal viewport-aware section observation, TOC anchor jump, multi-part info extraction, and anti-scroll loop detection', async () => {
+    // A. Real Chromium test: long multi-section article (generic documentation page), university portal, and gov info page
+    const acquired = await acquireBrowserInstance();
+    const context = await acquired.browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await context.newPage();
+    try {
+      const longDocHtml = `<!doctype html>
+        <html lang="en">
+          <head><title>System Reliability Handbook</title></head>
+          <body style="margin:0;font-family:sans-serif;line-height:1.5">
+            <header style="height:260px;padding:16px">
+              <nav class="toc" aria-label="Table of contents">
+                <h2>Contents</h2>
+                <a href="#overview">Overview</a>
+                <a href="#definition">Definition</a>
+                <a href="#principles">Key Principles</a>
+                <a href="#history">History</a>
+              </nav>
+            </header>
+            <main id="content">
+              <h1>System Reliability Handbook</h1>
+              <section id="overview">
+                <h2>Overview</h2>
+                <p>${'Introductory banner overview text about general handbook structure and reading order. '.repeat(28)}</p>
+              </section>
+              <div style="height:1100px"></div>
+              <section id="definition">
+                <h2>Definition</h2>
+                <p>Reliability is the measurable probability that a system performs its intended function consistently under specified operating conditions for a defined period of time.</p>
+                <p hidden>Hidden secret draft definition that must never be extracted as visible evidence.</p>
+                <div style="display:none"><p>Display-none internal note that must never appear in activeSection or viewportText.</p></div>
+                <ul>
+                  <li>Availability: uptime readiness when users initiate requests</li>
+                  <li>Fault tolerance: graceful degradation under partial failures</li>
+                  <li>Recoverability: bounded restoration time after incidents</li>
+                  <li>Consistency: predictable output across repeated invocations</li>
+                </ul>
+              </section>
+              <div style="height:900px"></div>
+              <section id="principles">
+                <h2>Key Principles</h2>
+                <p>Engineering teams operationalize reliability through observability, automated verification, and incremental rollout safeguards.</p>
+              </section>
+            </main>
+          </body>
+        </html>`;
+
+      await page.setContent(longDocHtml, { waitUntil: 'load' });
+      const topSnap = await capturePageSnapshot(page, { httpStatus: 200 });
+      assert.equal(topSnap.activeSection?.heading, 'Overview');
+      assert.ok((topSnap.sections?.length || 0) >= 3, 'Should index visible document sections');
+
+      // Simulate clicking the TOC #definition anchor link
+      await page.locator('a[href="#definition"]').click();
+      await page.waitForTimeout(120);
+      const jumpedSnap = await capturePageSnapshot(page, { httpStatus: 200 });
+
+      assert.ok(jumpedSnap.scrollY > 900, `Anchor click should scroll down (got scrollY=${jumpedSnap.scrollY})`);
+      assert.equal(jumpedSnap.urlHash, 'definition');
+      assert.equal(jumpedSnap.activeSection?.heading, 'Definition');
+      assert.equal(jumpedSnap.activeSection?.id, 'definition');
+      assert.equal(jumpedSnap.activeSection?.inViewport, true);
+      assert.ok(
+        jumpedSnap.activeSection?.text.includes('measurable probability that a system performs its intended function'),
+        'Active section must capture real visible definition paragraph below the fold',
+      );
+      assert.ok(
+        jumpedSnap.activeSection?.listItems.length === 4,
+        `Active section should capture 4 visible list items (got ${jumpedSnap.activeSection?.listItems.length})`,
+      );
+      assert.ok(
+        !jumpedSnap.activeSection?.text.includes('Hidden secret draft') &&
+          !jumpedSnap.viewportText?.includes('Display-none internal note'),
+        'Hidden and display:none text must NEVER be surfaced as visible evidence',
+      );
+      assert.ok(
+        jumpedSnap.viewportText?.includes('Availability: uptime readiness'),
+        'viewportText must reflect content actually on screen at scrolled position',
+      );
+
+      // Verify state fingerprint changes meaningfully when jumping to a section
+      assert.notEqual(computeStateFingerprint(topSnap), computeStateFingerprint(jumpedSnap));
+
+      // Verify prompt payload surfaces ACTIVE SECTION, VIEWPORT TEXT, SECTIONS, and TASK CHECK
+      const taskDesc = 'Find and summarize the definition of reliability and list its key components on the page.';
+      const prompt = buildActionPromptPayload({
+        taskDescription: taskDesc,
+        condition: 'E2',
+        persona: DEFAULT_PERSONAS[0],
+        snapshot: jumpedSnap,
+        history: [],
+        stepNumber: 2,
+        maxSteps: 10,
+        progressWarning: 'Task-relevant content is ALREADY visible in "Definition".',
+      });
+      assert.ok(prompt.includes('ACTIVE SECTION (visible at current scroll position):'));
+      assert.ok(prompt.includes('Definition (#definition) [IN VIEW]'));
+      assert.ok(prompt.includes('VIEWPORT TEXT (currently visible on screen):'));
+      assert.ok(prompt.includes('SECTIONS:'));
+      assert.ok(prompt.includes('TASK CHECK: Requested=[definition, key components, summary]'));
+      assert.ok(prompt.includes('LOOP WARNING:'));
+
+      // Verify multi-part info retrieval succeeds when grounded in scrolled activeSection (even though bodyExcerpt starts at top!)
+      const completeCheck = verifyInfoRetrievalEvidence({
+        taskDescription: taskDesc,
+        snapshot: {
+          ...jumpedSnap,
+          // Simulate bodyExcerpt truncated at top-of-document intro (the exact failure mode from exp_54fe05ada5181173!)
+          bodyExcerpt: 'Introductory banner overview text about general handbook structure and reading order. '.repeat(12),
+        },
+        extractedDefinition:
+          'Reliability is the measurable probability that a system performs its intended function consistently under specified operating conditions for a defined period of time.',
+        identifiedKeyComponents: ['Availability', 'Fault tolerance', 'Recoverability', 'Consistency'],
+        extractedSummary:
+          'Reliability is the measurable probability a system performs consistently under operating conditions, composed of availability, fault tolerance, recoverability, and consistency.',
+        supportingText:
+          'Reliability is the measurable probability that a system performs its intended function consistently under specified operating conditions for a defined period of time.',
+      });
+      assert.equal(completeCheck.verified, true, `Expected complete verification, got missing: ${completeCheck.missingRequirements.join(', ')}`);
+      assert.equal(completeCheck.record.identifiedKeyComponents.length, 4);
+
+      // Verify missing components stays INCOMPLETE (never falsely marked complete!)
+      const incompleteCheck = verifyInfoRetrievalEvidence({
+        taskDescription: taskDesc,
+        snapshot: {
+          ...jumpedSnap,
+          activeSection: {
+            id: 'definition',
+            heading: 'Definition',
+            text: 'Reliability is the measurable probability that a system performs its intended function consistently under specified operating conditions for a defined period of time.',
+            listItems: [],
+            inViewport: true,
+          },
+          viewportText: 'Definition Reliability is the measurable probability that a system performs its intended function consistently under specified operating conditions.',
+          bodyExcerpt: 'Introductory banner overview text.',
+        },
+        extractedDefinition:
+          'Reliability is the measurable probability that a system performs its intended function consistently under specified operating conditions for a defined period of time.',
+        identifiedKeyComponents: [],
+        extractedSummary: 'Reliability measures consistent performance under operating conditions.',
+      });
+      assert.equal(incompleteCheck.verified, false, 'Must remain incomplete when key components are missing');
+      assert.ok(incompleteCheck.missingRequirements.some((m) => m.includes('key components')));
+
+      // Verify hidden text can NEVER verify an info-retrieval claim
+      const hiddenAttempt = verifyInfoRetrievalEvidence({
+        taskDescription: taskDesc,
+        snapshot: jumpedSnap,
+        extractedDefinition: 'Hidden secret draft definition that must never be extracted as visible evidence.',
+        identifiedKeyComponents: ['Availability', 'Fault tolerance'],
+        extractedSummary: 'Hidden secret draft definition for reliability handbook.',
+        supportingText: 'Hidden secret draft definition that must never be extracted as visible evidence.',
+      });
+      assert.equal(hiddenAttempt.verified, false, 'Must reject hidden/non-visible content as evidence');
+
+      // B. Universal check on University Portal & Government Policy page
+      await page.setContent(`<!doctype html><html><head><title>State University Admissions</title></head><body><main><section id="eligibility"><h2>Eligibility Criteria</h2><p>Applicants must hold an accredited secondary diploma with a minimum 3.0 cumulative GPA and submit standardized test scores or a waiver request before the priority deadline.</p><ul><li>Official academic transcript</li><li>Personal statement essay</li><li>Two faculty recommendation letters</li></ul></section></main></body></html>`);
+      const uniSnap = await capturePageSnapshot(page, { httpStatus: 200 });
+      assert.equal(uniSnap.activeSection?.heading, 'Eligibility Criteria');
+      assert.equal(uniSnap.activeSection?.listItems.length, 3);
+
+      await page.setContent(`<!doctype html><html><head><title>Municipal Permit Guidelines</title></head><body><main><section id="fees"><h2>Fee Schedule</h2><p>Standard residential permit applications require a base filing fee of $125 plus inspection charges calculated by project square footage.</p></section></main></body></html>`);
+      const govSnap = await capturePageSnapshot(page, { httpStatus: 200 });
+      assert.equal(govSnap.activeSection?.heading, 'Fee Schedule');
+      assert.ok(govSnap.activeSection?.text.includes('$125'));
+
+      // C. Action loop detection tests (all universal scenarios)
+      const mkAction = (actionNumber: number, actionType: 'scroll' | 'click' | 'search', targetElement: string, observation: string, inputValue?: string, pageUrl?: string) => ({
+        actionNumber,
+        actionType,
+        targetElement,
+        observation,
+        inputValue,
+        pageUrl: pageUrl || 'https://docs.example.org/handbook#definition',
+        reasoningSummary: 'test',
+        status: 'success' as const,
+        timestamp: new Date().toISOString(),
+      });
+
+      // C1. Consecutive scrolling while target content is already visible warns at 2, halts at 4
+      const warnScrollVisible = analyzeActionProgress({
+        taskDescription: taskDesc,
+        snapshot: jumpedSnap,
+        history: [
+          mkAction(1, 'click', 'Definition', 'Jumped to in-page section #definition (scroll 0→1200px).'),
+          mkAction(2, 'scroll', 'Page down', 'Scrolled 1200→1850px (same section "Definition", viewport updated).'),
+          mkAction(3, 'scroll', 'Page down', 'Scrolled 1850→2500px (same section "Definition", viewport updated).'),
+        ],
+      });
+      assert.equal(warnScrollVisible.shouldWarn, true);
+      assert.equal(warnScrollVisible.shouldHalt, false);
+      assert.equal(warnScrollVisible.reasonKind, 'repeated_scroll_content_visible');
+
+      const haltScrollVisible = analyzeActionProgress({
+        taskDescription: taskDesc,
+        snapshot: jumpedSnap,
+        history: [
+          mkAction(1, 'click', 'Definition', 'Jumped to in-page section #definition.'),
+          mkAction(2, 'scroll', 'Page down', 'Scrolled 1200→1850px (same section "Definition").'),
+          mkAction(3, 'scroll', 'Page down', 'Scrolled 1850→2500px (same section "Definition").'),
+          mkAction(4, 'scroll', 'Page down', 'Scrolled 2500→3150px (same section "Definition").'),
+          mkAction(5, 'scroll', 'Page down', 'Scrolled 3150→3800px (same section "Definition").'),
+        ],
+      });
+      assert.equal(haltScrollVisible.shouldHalt, true);
+      assert.equal(haltScrollVisible.reasonKind, 'repeated_scroll_content_visible');
+
+      // C2. Legitimate single progressive scroll with new section heading is ALLOWED (no warn, no halt)
+      const legitScroll = analyzeActionProgress({
+        taskDescription: 'Browse product categories across the catalog',
+        snapshot: { ...topSnap, scrollY: 650, scrollHeight: 3500 },
+        history: [
+          mkAction(1, 'scroll', 'Page down', 'Scrolled 0→650px. New section in view: "Audio Gear".'),
+        ],
+      });
+      assert.equal(legitScroll.shouldWarn, false);
+      assert.equal(legitScroll.shouldHalt, false);
+
+      // C3. Repeated stalled scroll at bottom warns & halts safely
+      const stalledScroll = analyzeActionProgress({
+        taskDescription: taskDesc,
+        snapshot: { ...jumpedSnap, scrollY: 2600, scrollHeight: 2800, viewportHeight: 720 },
+        history: [
+          mkAction(1, 'scroll', 'Page down', 'No new content revealed (scroll position unchanged at 2600/2800px).'),
+          mkAction(2, 'scroll', 'Page down', 'No new content revealed (scroll position unchanged at 2600/2800px).'),
+          mkAction(3, 'scroll', 'Page down', 'No new content revealed (scroll position unchanged at 2600/2800px).'),
+        ],
+      });
+      assert.equal(stalledScroll.shouldHalt, true);
+      assert.equal(stalledScroll.reasonKind, 'repeated_scroll_stalled');
+
+      // C4. Repeated same-section anchor click & unchanged search & unchanged click
+      const repeatedAnchor = analyzeActionProgress({
+        taskDescription: taskDesc,
+        snapshot: jumpedSnap,
+        history: [
+          mkAction(1, 'click', 'Definition', 'Jumped to in-page section #definition.'),
+          mkAction(2, 'click', 'Definition', 'Jumped to in-page section #definition.'),
+          mkAction(3, 'click', 'Definition', 'Jumped to in-page section #definition.'),
+        ],
+      });
+      assert.equal(repeatedAnchor.shouldHalt, true);
+      assert.equal(repeatedAnchor.reasonKind, 'repeated_same_anchor');
+
+      const repeatedSearch = analyzeActionProgress({
+        taskDescription: 'Search for admission deadline',
+        snapshot: uniSnap,
+        history: [
+          mkAction(1, 'search', 'Search', 'Submitted', 'admission deadline', 'https://uni.example.edu/'),
+          mkAction(2, 'search', 'Search', 'Submitted', 'admission deadline', 'https://uni.example.edu/'),
+          mkAction(3, 'search', 'Search', 'Submitted', 'admission deadline', 'https://uni.example.edu/'),
+        ],
+      });
+      assert.equal(repeatedSearch.shouldHalt, true);
+      assert.equal(repeatedSearch.reasonKind, 'repeated_unchanged_search');
+
+      const repeatedUnchangedClick = analyzeActionProgress({
+        taskDescription: taskDesc,
+        snapshot: govSnap,
+        history: [
+          mkAction(1, 'click', 'Details', 'URL unchanged after click'),
+          mkAction(2, 'click', 'Details', 'URL unchanged after click'),
+          mkAction(3, 'click', 'Details', 'URL unchanged after click'),
+        ],
+      });
+      assert.equal(repeatedUnchangedClick.shouldHalt, true);
+      assert.equal(repeatedUnchangedClick.reasonKind, 'repeated_unchanged_click');
+
+      // D. Deterministic fallback stops honestly as Incomplete when activeSection is already visible instead of scrolling blindly
+      const fbDecision = decideFallbackAction({
+        taskDescription: taskDesc,
+        condition: 'E2',
+        persona: DEFAULT_PERSONAS[0],
+        snapshot: {
+          ...jumpedSnap,
+          bodyExcerpt: 'Introductory banner overview text.',
+        },
+        history: [],
+        observedProducts: [],
+      });
+      assert.equal(fbDecision.actionType, 'stop');
+      assert.equal(fbDecision.taskAppearsComplete, false);
+    } finally {
+      await context.close();
+      releaseBrowserInstance();
+    }
+  });
+
+  it('54. Complex universal info retrieval: opening viewport, tables, expandable sections, multi-section/page memory, task planning, fallback & E1-E3/P1-P4 integrity', async () => {
+    const acquired = await acquireBrowserInstance();
+    const context = await acquired.browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await context.newPage();
+    try {
+      // 1. Opening-viewport direct extraction (preserves exp_b17c75da88012a34 fast path)
+      await page.setContent(`<!doctype html>
+        <html>
+          <head><title>Web Accessibility Guide</title></head>
+          <body>
+            <main>
+              <h1>Web Accessibility</h1>
+              <section id="intro">
+                <h2>Introduction</h2>
+                <p>Accessibility is the inclusive practice of ensuring websites and digital tools remain usable by people with diverse abilities and assistive technologies.</p>
+                <ul>
+                  <li>Perceivable: information is presented in ways users can perceive</li>
+                  <li>Operable: interface controls work across keyboard and pointer input</li>
+                </ul>
+              </section>
+            </main>
+          </body>
+        </html>`);
+      const obsStart = Date.now();
+      const openingSnap = await capturePageSnapshot(page, { httpStatus: 200 });
+      const obsMs = Date.now() - obsStart;
+      assert.ok(obsMs < 2000, `DOM observation should stay fast (got ${obsMs}ms)`);
+      const openingTask = 'Find and summarize the definition of accessibility and list its key components.';
+      const openingPlan = assessInfoTaskProgress({ taskDescription: openingTask, snapshot: openingSnap });
+      assert.deepEqual(openingPlan.missingParts, [], `All opening-viewport parts should be ready immediately (missing=${openingPlan.missingParts.join(',')})`);
+      assert.ok(openingPlan.planSummary.includes('extract directly with source quotes and stop'));
+
+      // 2. HTML Tables + Hidden table exclusion + Expandable <details>/<summary> & aria-expanded controls
+      await page.setContent(`<!doctype html>
+        <html>
+          <head><title>University Tuition & Deadlines</title></head>
+          <body>
+            <main>
+              <section id="fees">
+                <h2>Tuition Schedule</h2>
+                <table>
+                  <caption>Annual Tuition</caption>
+                  <thead><tr><th>Program</th><th>Tuition</th><th>Priority Deadline</th></tr></thead>
+                  <tbody>
+                    <tr><td>Computer Science</td><td>$14,500</td><td>Jan 15</td></tr>
+                    <tr><td>Data Science</td><td>$15,200</td><td>Feb 1</td></tr>
+                    <tr style="display:none"><td>Secret Program</td><td>$99,999</td><td>Dec 31</td></tr>
+                  </tbody>
+                </table>
+                <table hidden>
+                  <thead><tr><th>Hidden</th></tr></thead>
+                  <tbody><tr><td>Must never extract</td></tr></tbody>
+                </table>
+                <details>
+                  <summary>Financial Aid Eligibility</summary>
+                  <p>Students with minimum 3.0 GPA qualify for merit scholarships.</p>
+                </details>
+                <button type="button" aria-expanded="false">Show Campus Housing Details</button>
+              </section>
+            </main>
+          </body>
+        </html>`);
+      const tableSnap = await capturePageSnapshot(page, { httpStatus: 200 });
+      assert.equal(tableSnap.tables?.length, 1, 'Hidden table must be excluded');
+      assert.equal(tableSnap.tables?.[0].caption, 'Annual Tuition');
+      assert.deepEqual(tableSnap.tables?.[0].headers, ['Program', 'Tuition', 'Priority Deadline']);
+      assert.equal(tableSnap.tables?.[0].rows.length, 2, 'display:none row must be excluded');
+      assert.ok(!formatTableSummaryLine(tableSnap.tables![0]).includes('Secret Program'));
+      assert.ok(tableSnap.activeSection?.text.includes('$14,500'), 'Table row facts must appear in activeSection.text');
+
+      const collapsedSummary = tableSnap.interactiveElements.find((e) => e.tag === 'summary');
+      assert.equal(collapsedSummary?.expanded, false, '<summary> inside closed <details> must be flagged expanded=false');
+      const collapsedBtn = tableSnap.interactiveElements.find((e) => e.text.includes('Campus Housing'));
+      assert.equal(collapsedBtn?.expanded, false, 'aria-expanded="false" control must be flagged expanded=false');
+
+      // Expand the <details> control and confirm expanded=true and newly revealed text
+      await page.locator('summary').click();
+      const expandedSnap = await capturePageSnapshot(page, { httpStatus: 200 });
+      assert.equal(expandedSnap.interactiveElements.find((e) => e.tag === 'summary')?.expanded, true);
+      assert.ok(expandedSnap.bodyExcerpt.includes('merit scholarships'));
+
+      // 3. Multi-section & multi-linked-page collected evidence memory + provenance verification
+      const collected: CollectedInfoEntry[] = [];
+      const page1DefSnap = {
+        ...openingSnap,
+        url: 'https://handbook.example.edu/accessibility#overview',
+        activeSection: {
+          id: 'overview',
+          heading: 'Overview',
+          text: 'Accessibility is the inclusive practice of ensuring websites and digital tools remain usable by people with diverse abilities and assistive technologies.',
+          listItems: [],
+          inViewport: true,
+        },
+        viewportText: 'Accessibility is the inclusive practice of ensuring websites and digital tools remain usable by people with diverse abilities and assistive technologies.',
+        bodyExcerpt: 'Short intro only.',
+      };
+      const page2CompSnap = {
+        ...tableSnap,
+        url: 'https://handbook.example.edu/principles#pillars',
+        activeSection: {
+          id: 'pillars',
+          heading: 'Key Pillars',
+          text: 'Core principles guide accessible design and engineering across every user interface.',
+          listItems: ['Perceivable', 'Operable', 'Understandable', 'Robust'],
+          inViewport: true,
+        },
+        viewportText: 'Core principles guide accessible design and engineering.',
+        bodyExcerpt: 'Unrelated page header text.',
+      };
+
+      assert.equal(recordCollectedInfoEntry(collected, page1DefSnap, openingTask), true);
+      assert.equal(recordCollectedInfoEntry(collected, page2CompSnap, openingTask), true);
+      // Duplicate non-improving visit must return false (no redundant growth)
+      assert.equal(recordCollectedInfoEntry(collected, page2CompSnap, openingTask), false);
+      assert.equal(collected.length, 2);
+
+      // Multi-part task plan detects both parts are satisfied across collected + current evidence
+      const multiPlan = assessInfoTaskProgress({
+        taskDescription: openingTask,
+        snapshot: page2CompSnap,
+        collectedInfo: collected,
+      });
+      assert.deepEqual(multiPlan.missingParts, []);
+      assert.equal(multiPlan.collectedEarlierCount, 2);
+
+      // Multi-source verification passes using definition from Page 1 + components from Page 2
+      const multiVerify = verifyInfoRetrievalEvidence({
+        taskDescription: openingTask,
+        snapshot: page2CompSnap,
+        collectedInfo: collected,
+        extractedDefinition:
+          'Accessibility is the inclusive practice of ensuring websites and digital tools remain usable by people with diverse abilities and assistive technologies.',
+        identifiedKeyComponents: ['Perceivable', 'Operable', 'Understandable', 'Robust'],
+        extractedSummary:
+          'Accessibility ensures digital tools are usable by people with diverse abilities, built around perceivable, operable, understandable, and robust pillars.',
+        supportingText:
+          'Accessibility is the inclusive practice of ensuring websites and digital tools remain usable by people with diverse abilities and assistive technologies.',
+      });
+      assert.equal(multiVerify.verified, true, `Multi-source verification failed: ${multiVerify.missingRequirements.join(', ')}`);
+      assert.ok(multiVerify.verificationNote.includes('observed section(s)/page(s)'));
+
+      // Missing/unverifiable detail remains Incomplete (never fabricated!)
+      const unverifiedCheck = verifyInfoRetrievalEvidence({
+        taskDescription: 'Find the annual tuition fees and admissions contact email.',
+        snapshot: tableSnap,
+        collectedInfo: [],
+      });
+      assert.equal(unverifiedCheck.verified, false);
+      assert.ok(unverifiedCheck.missingRequirements.some((m) => m.includes('email')));
+
+      // 4. Deterministic fallback verifies real table facts (tuition + deadline) without fabricating rich summaries
+      const tableFallback = decideFallbackAction({
+        taskDescription: 'Find the Computer Science tuition fee and priority deadline.',
+        condition: 'E3',
+        persona: DEFAULT_PERSONAS[2], // P3 impatient
+        snapshot: tableSnap,
+        history: [],
+        observedProducts: [],
+        collectedInfo: [],
+      });
+      assert.equal(tableFallback.executionMode, 'fallback');
+      assert.equal(tableFallback.taskAppearsComplete, true);
+      assert.ok(tableFallback.completionEvidence?.includes('$14,500'));
+
+      // 5. Prompt preserves E1/E2/E3 & P1-P4 while surfacing TASK PLAN, VISIBLE TABLES, COLLECTED EVIDENCE, and [EXPANDABLE:collapsed]
+      for (const cond of ['E1', 'E2', 'E3'] as const) {
+        for (const persona of DEFAULT_PERSONAS) {
+          const prompt = buildActionPromptPayload({
+            taskDescription: 'Find the annual tuition fees and financial aid eligibility details.',
+            condition: cond,
+            persona,
+            snapshot: tableSnap,
+            history: [],
+            stepNumber: 2,
+            maxSteps: 10,
+            collectedInfo: collected,
+          });
+          assert.ok(prompt.includes(`COND: ${cond}`));
+          if (cond !== 'E1') assert.ok(prompt.includes(persona.code));
+          assert.ok(prompt.includes('TASK PLAN:'));
+          assert.ok(prompt.includes('VISIBLE TABLES:'));
+          assert.ok(prompt.includes('COLLECTED EVIDENCE'));
+          assert.ok(prompt.includes('[EXPANDABLE:collapsed]'));
+        }
+      }
+    } finally {
+      await context.close();
+      releaseBrowserInstance();
     }
   });
 });
